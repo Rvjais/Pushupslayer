@@ -1,0 +1,4 @@
+# MediaPipe Tasks Vision & JNI keep rules
+-keep class com.google.mediapipe.** { *; }
+-keepclassmembers class com.google.mediapipe.** { *; }
+-dontwarn com.google.mediapipe.**

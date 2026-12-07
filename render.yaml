@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: pushup-slayer-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: python backend/server.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: PUSHUP_SLAYER_DB
+        value: /tmp/pushup_slayer.db

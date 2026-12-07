@@ -32,10 +32,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Diamond
+import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MonetizationOn
-import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Star
@@ -96,7 +94,7 @@ fun StoryScreen(
     onSelectQuest: (StoryQuest) -> Unit,
     onDismissQuest: () -> Unit,
     onStartQuest: (StoryQuest) -> Unit,
-    onOpenNotifications: () -> Unit,
+    onOpenAchievements: () -> Unit = {},
 ) {
     val questsAscending = state.storyQuests
     val questsTopToBottom = questsAscending.reversed()
@@ -183,14 +181,14 @@ fun StoryScreen(
                     bottom = contentPadding.calculateBottomPadding(),
                 ),
         ) {
-            // Top Campaign Header (Currency + Chapter Title + Medal Progress + Bell)
+            // Clean functional Story header (Quick-start current stage + Chapter Title + Badge Vault)
             StoryHeaderBar(
-                coins = state.coins,
                 chapterTitle = activeChapterTitle,
+                currentStageNumber = currentQuest?.stageNumber ?: questsAscending.size,
                 completedCount = completedCount,
                 totalCount = questsAscending.size,
-                unreadNotifications = state.unreadNotificationCount,
-                onOpenNotifications = onOpenNotifications,
+                onJumpToCurrentStage = { currentQuest?.let(onSelectQuest) },
+                onOpenAchievements = onOpenAchievements,
             )
 
             // Winding Vertical Trail (Stage 1 at bottom climbing up to Boss at top)
@@ -393,12 +391,12 @@ fun StoryScreen(
 
 @Composable
 private fun StoryHeaderBar(
-    coins: Int,
     chapterTitle: String,
+    currentStageNumber: Int,
     completedCount: Int,
     totalCount: Int,
-    unreadNotifications: Int,
-    onOpenNotifications: () -> Unit,
+    onJumpToCurrentStage: () -> Unit,
+    onOpenAchievements: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -407,26 +405,29 @@ private fun StoryHeaderBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Currency / Embers pill (top-left like screenshot's "759")
+        // Quick-open pill for the player's current unlocked stage
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = Color(0xCC16110D),
-            modifier = Modifier.border(1.2.dp, Color(0xFF9E7728), RoundedCornerShape(22.dp)),
+            modifier = Modifier
+                .clip(RoundedCornerShape(22.dp))
+                .border(1.2.dp, Color(0xFF9E7728), RoundedCornerShape(22.dp))
+                .clickable(onClick = onJumpToCurrentStage),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Diamond,
-                    contentDescription = "Embers",
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Open Stage $currentStageNumber",
                     tint = ArenaColors.EmberGold,
                     modifier = Modifier.size(16.dp),
                 )
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    text = "$coins",
-                    style = MaterialTheme.typography.titleSmall,
+                    text = "STAGE $currentStageNumber",
+                    style = MaterialTheme.typography.labelLarge,
                     color = Color(0xFFF3E4C0),
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -487,68 +488,34 @@ private fun StoryHeaderBar(
             }
         }
 
-        // Right Progress Pill + Notifications Bell
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        // Interactive Story Progress & Badge Vault button
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = Color(0xCC16110D),
+            modifier = Modifier
+                .clip(RoundedCornerShape(22.dp))
+                .border(1.2.dp, Color(0xFF9E7728), RoundedCornerShape(22.dp))
+                .clickable(onClick = onOpenAchievements),
         ) {
-            Surface(
-                shape = CircleShape,
-                color = Color(0xCC16110D),
-                modifier = Modifier
-                    .size(40.dp)
-                    .border(1.2.dp, Color(0xFF9E7728), CircleShape),
+            Row(
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.WorkspacePremium,
-                        contentDescription = null,
-                        tint = ArenaColors.EmberGold,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "$completedCount/$totalCount",
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFFF3E4C0),
-                        lineHeight = 10.sp,
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xCC16110D))
-                    .border(1.2.dp, Color(0xFF9E7728), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                IconButton(
-                    onClick = onOpenNotifications,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Notifications,
-                        contentDescription = "Notifications",
-                        tint = ArenaColors.EmberGold,
-                        modifier = Modifier.size(19.dp),
-                    )
-                }
-                if (unreadNotifications > 0) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 5.dp, end = 5.dp)
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(ArenaColors.Primary),
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.EmojiEvents,
+                    contentDescription = "Story Badges",
+                    tint = ArenaColors.EmberGold,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "$completedCount/$totalCount",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color(0xFFF3E4C0),
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
     }
@@ -830,14 +797,14 @@ private fun StoryQuestBriefingDialog(
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.MonetizationOn,
+                                imageVector = Icons.Rounded.WorkspacePremium,
                                 contentDescription = null,
                                 tint = ArenaColors.EmberGold,
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "+${quest.coinReward} Embers",
+                                text = "Stage ${quest.stageNumber} Badge",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = ArenaColors.EmberGold,
                             )
@@ -881,7 +848,7 @@ private fun StoryScreenPreview() {
             onSelectQuest = {},
             onDismissQuest = {},
             onStartQuest = {},
-            onOpenNotifications = {},
+            onOpenAchievements = {},
         )
     }
 }

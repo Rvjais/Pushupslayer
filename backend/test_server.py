@@ -5,14 +5,14 @@ import threading
 import unittest
 from urllib import error, request
 
-from server import create_server
+from server import create_server, normalize_postgres_url
 
 
 class BackendIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp_dir.name, "test.db")
-        self.server = create_server(host="127.0.0.1", port=0, db_path=self.db_path)
+        self.server = create_server(host="127.0.0.1", port=0, db_path=self.db_path, database_url="")
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -21,7 +21,7 @@ class BackendIntegrationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.shutdown()
         self.server.server_close()
-        self.server.db.conn.close()  # type: ignore[attr-defined]
+        self.server.db.close()  # type: ignore[attr-defined]
         self.tmp_dir.cleanup()
 
     def _req(
@@ -42,10 +42,20 @@ class BackendIntegrationTests(unittest.TestCase):
         except error.HTTPError as e:
             return e.code, json.loads(e.read().decode("utf-8"))
 
+    def test_normalize_postgres_url_adds_sslmode_for_aiven(self) -> None:
+        raw = "postgres://avnadmin:pass@pg-demo.aivencloud.com:12345/defaultdb"
+        self.assertEqual(
+            normalize_postgres_url(raw),
+            "postgresql://avnadmin:pass@pg-demo.aivencloud.com:12345/defaultdb?sslmode=require",
+        )
+        already = "postgresql://avnadmin:pass@pg-demo.aivencloud.com:12345/defaultdb?sslmode=require"
+        self.assertEqual(normalize_postgres_url(already), already)
+
     def test_health_and_clean_initial_database(self) -> None:
         status, health = self._req("GET", "/health")
         self.assertEqual(status, 200)
         self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["database"], "sqlite")
 
         # No fake/dummy users or groups pre-seeded
         s_search, res_search = self._req("GET", "/users/search?q=")
@@ -158,6 +168,27 @@ class BackendIntegrationTests(unittest.TestCase):
         self.assertIn("rep_1", res_match["user"]["unlockedBadgeIds"])
         self.assertIn("pb_10", res_match["user"]["unlockedBadgeIds"])
         self.assertIn("story_1", res_match["user"]["unlockedBadgeIds"])
+
+    def test_keepalive_endpoint_and_worker_crud_and_ping(self) -> None:
+        status, res = self._req("GET", "/keepalive")
+        self.assertEqual(status, 200)
+        self.assertEqual(res["status"], "ok")
+        pulse = res["dbPulse"]
+        self.assertTrue(pulse["ok"])
+        self.assertTrue(pulse["verifiedRead"])
+        self.assertTrue(pulse["deleted"])
+        self.assertEqual(pulse["remainingRows"], 0)
+        self.assertTrue(pulse["word"].startswith("slayer_pulse_"))
+
+        # Verify KeepAliveWorker can both run DB CRUD and ping the server URL
+        worker = self.server.keepalive  # type: ignore[attr-defined]
+        worker.self_ping_url = f"{self.base_url}/health"
+        result = worker.run_once()
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["httpStatus"], 200)
+        self.assertTrue(result["dbPulse"]["ok"])
+        self.assertEqual(result["dbPulse"]["remainingRows"], 0)
+        self.assertEqual(result["runs"], 1)
 
 
 if __name__ == "__main__":

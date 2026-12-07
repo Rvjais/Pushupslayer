@@ -1,1 +1,1 @@
-# PushUp Slayer backend uses Python 3.11 standard library only (no third-party pip packages required).
+psycopg2-binary==2.9.10

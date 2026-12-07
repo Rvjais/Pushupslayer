@@ -46,7 +46,6 @@ import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.MonetizationOn
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Star
@@ -1362,13 +1361,13 @@ fun MatchResultScreen(
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.MonetizationOn,
+                                imageVector = Icons.Rounded.Whatshot,
                                 contentDescription = null,
                                 tint = ArenaColors.EmberGold,
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "+${result.previewCoinsEarned} Embers",
+                                text = "+${result.validReps} Total Reps",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = ArenaColors.EmberGold,
                                 fontWeight = FontWeight.Bold,

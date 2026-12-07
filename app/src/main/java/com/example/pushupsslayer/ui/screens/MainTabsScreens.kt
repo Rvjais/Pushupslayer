@@ -1835,17 +1835,28 @@ fun SettingsDialog(
                         colors = SwitchDefaults.colors(checkedTrackColor = ArenaColors.Primary),
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = state.backendUrl == "http://127.0.0.1:8080",
-                        onClick = { onBackendUrlChange("http://127.0.0.1:8080") },
-                        label = { Text("USB (127.0.0.1)") },
-                    )
-                    FilterChip(
-                        selected = state.backendUrl == "http://10.0.2.2:8080",
-                        onClick = { onBackendUrlChange("http://10.0.2.2:8080") },
-                        label = { Text("Emulator") },
-                    )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        FilterChip(
+                            selected = state.backendUrl == "https://pushup-slayer-backend.onrender.com",
+                            onClick = { onBackendUrlChange("https://pushup-slayer-backend.onrender.com") },
+                            label = { Text("Render (Live)") },
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = state.backendUrl == "http://127.0.0.1:8080",
+                            onClick = { onBackendUrlChange("http://127.0.0.1:8080") },
+                            label = { Text("USB (127.0.0.1)") },
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = state.backendUrl == "http://10.0.2.2:8080",
+                            onClick = { onBackendUrlChange("http://10.0.2.2:8080") },
+                            label = { Text("Emulator") },
+                        )
+                    }
                 }
                 Text(
                     text = "Backend: ${state.backendUrl}\nStatus: ${

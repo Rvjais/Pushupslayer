@@ -3,6 +3,7 @@ package com.example.pushupsslayer.ui.screens
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -293,7 +294,15 @@ fun OnboardingScreen(
                             color = ArenaColors.TextPrimary,
                         )
                         Spacer(modifier = Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = state.backendUrl == "https://pushup-slayer-backend.onrender.com",
+                                onClick = { onBackendUrlChange("https://pushup-slayer-backend.onrender.com") },
+                                label = { Text("Render (Live)") },
+                            )
                             FilterChip(
                                 selected = state.backendUrl == "http://127.0.0.1:8080",
                                 onClick = { onBackendUrlChange("http://127.0.0.1:8080") },
@@ -309,7 +318,7 @@ fun OnboardingScreen(
                         RpgTextField(
                             value = state.backendUrl,
                             onValueChange = onBackendUrlChange,
-                            placeholder = "http://127.0.0.1:8080",
+                            placeholder = "https://pushup-slayer-backend.onrender.com",
                             leadingIcon = Icons.Rounded.Sensors,
                         )
                         if (state.backendState is BackendConnectionState.Offline) {

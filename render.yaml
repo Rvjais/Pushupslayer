@@ -9,5 +9,11 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.9"
-      - key: PUSHUP_SLAYER_DB
-        value: /tmp/pushup_slayer.db
+      - key: DATABASE_URL
+        sync: false
+      - key: KEEPALIVE_ENABLED
+        value: "true"
+      - key: KEEPALIVE_INTERVAL_SEC
+        value: "600"
+      - key: SELF_PING_URL
+        value: "https://pushup-slayer-backend.onrender.com/health"

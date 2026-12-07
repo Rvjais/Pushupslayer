@@ -334,7 +334,7 @@ fun IronArenaApp(
                 onSelectQuest = { quest -> onSelectStoryQuest(quest) },
                 onDismissQuest = { onSelectStoryQuest(null) },
                 onStartQuest = onStartStoryQuest,
-                onOpenNotifications = { onSetNotificationsOpen(true) },
+                onOpenAchievements = onOpenAchievements,
             )
 
             MainDestination.CHAT -> ChatHubScreen(

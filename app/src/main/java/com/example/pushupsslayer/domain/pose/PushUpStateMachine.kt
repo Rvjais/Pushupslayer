@@ -3,7 +3,9 @@ package com.example.pushupsslayer.domain.pose
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.sqrt
 
 /**
@@ -11,12 +13,13 @@ import kotlin.math.sqrt
  * READY -> DESCENDING -> BOTTOM -> ASCENDING -> VALID_REP -> READY
  *
  * Supports side-on, 45-degree, and front-on (face facing camera) views:
- * - Uses 3D world landmarks when available for view-angle-invariant elbow angles, falling back
+ * - Uses 3D world landmarks when available for view-angle-invariant elbow angles and 3D spine
+ *   alignment (allowing posture/hip-sag detection even when facing the camera), falling back
  *   to aspect-corrected 2D angles when world landmarks are absent.
  * - When facing the camera (both shoulders visible with horizontal span), also tracks the
  *   normalized shoulder-to-wrist (or shoulder-to-elbow when wrists are cropped off bottom edge)
  *   vertical chest drop relative to shoulder width so monocular Z compression in front-on
- *   push-ups still counts full push-ups accurately.
+ *   push-ups catches both full reps AND shallow/incomplete attempts accurately.
  */
 class PushUpStateMachine(
     private val thresholds: PushUpThresholds = PushUpThresholds(),
@@ -30,6 +33,11 @@ class PushUpStateMachine(
     private var highestElbowInAscending: Float = 0f
     private var attemptStartMs: Long = 0L
     private var lastAcceptedRepMs: Long = -10_000L
+    private var lastProcessedTimestampMs: Long? = null
+    private var nonFrontFrameStreak: Int = 0
+    private var missingPoseFrameStreak: Int = 0
+    private var lastIsPureFrontView: Boolean = false
+    private var lastUsed3D: Boolean = false
     private var stickyCue: FormCue? = null
     private var stickyCueUntilMs: Long = 0L
 
@@ -53,6 +61,11 @@ class PushUpStateMachine(
         highestElbowInAscending = 0f
         attemptStartMs = 0L
         lastAcceptedRepMs = -10_000L
+        lastProcessedTimestampMs = null
+        nonFrontFrameStreak = 0
+        missingPoseFrameStreak = 0
+        lastIsPureFrontView = false
+        lastUsed3D = false
         stickyCue = null
         stickyCueUntilMs = 0L
         resetFrontBaseline()
@@ -84,7 +97,19 @@ class PushUpStateMachine(
             aspectRatio = frame.aspectRatio,
         )
 
+        val now = frame.timestampMs
+        val dtMs = lastProcessedTimestampMs?.let { (now - it).coerceIn(1L, 500L) } ?: 33L
+        lastProcessedTimestampMs = now
+
         if (armSelection == null) {
+            missingPoseFrameStreak += 1
+            if (missingPoseFrameStreak >= 12) {
+                phase = PushUpPhase.READY
+                lowestElbowInAttempt = 180f
+                highestElbowInAscending = 0f
+                smoothedElbowAngle = null
+                smoothedBodyError = null
+            }
             return PoseEvaluation(
                 phase = phase,
                 repCount = repCount,
@@ -99,9 +124,25 @@ class PushUpStateMachine(
             )
         }
 
-        val alpha = thresholds.emaSmoothingAlpha
+        missingPoseFrameStreak = 0
+        lastIsPureFrontView = armSelection.isPureFrontView
+        lastUsed3D = use3D
+
         val elbowAngle = smoothedElbowAngle?.let { prev ->
-            prev + alpha * (armSelection.elbowAngleDeg - prev)
+            if (thresholds.emaSmoothingAlpha >= 0.99f) {
+                prev + thresholds.emaSmoothingAlpha * (armSelection.elbowAngleDeg - prev)
+            } else {
+                val tauMs = (-33.0 / ln(1.0 - thresholds.emaSmoothingAlpha.coerceIn(0.1f, 0.95f)))
+                    .coerceIn(25.0, 120.0)
+                val dtAlpha = (1.0 - exp(-dtMs.toDouble() / tauMs)).toFloat().coerceIn(0.45f, 0.92f)
+                val rawDelta = armSelection.elbowAngleDeg - prev
+                val clampedTarget = if (dtMs <= 55L && abs(rawDelta) > 48f) {
+                    prev + rawDelta.coerceIn(-48f, 48f)
+                } else {
+                    armSelection.elbowAngleDeg
+                }
+                prev + dtAlpha * (clampedTarget - prev)
+            }
         } ?: armSelection.elbowAngleDeg
         smoothedElbowAngle = elbowAngle
 
@@ -109,15 +150,19 @@ class PushUpStateMachine(
             smoothedBodyError = null
             null
         } else {
+            val bodyAlpha = if (thresholds.emaSmoothingAlpha >= 0.99f) {
+                thresholds.emaSmoothingAlpha
+            } else {
+                thresholds.emaSmoothingAlpha.coerceIn(0.35f, 0.70f)
+            }
             armSelection.bodyErrorDeg?.let { rawErr ->
-                (smoothedBodyError?.let { prev -> prev + alpha * (rawErr - prev) } ?: rawErr).also {
+                (smoothedBodyError?.let { prev -> prev + bodyAlpha * (rawErr - prev) } ?: rawErr).also {
                     smoothedBodyError = it
                 }
             }
         }
 
         var repAccepted = false
-        val now = frame.timestampMs
 
         when (phase) {
             PushUpPhase.READY -> {
@@ -225,7 +270,12 @@ class PushUpStateMachine(
         if (activeSticky == FormCue.GOOD_REP) {
             return FormCue.GOOD_REP
         }
-        if (bodyError != null && bodyError > thresholds.maxBodyAlignmentErrorDeg) {
+        val maxBodyErr = if (lastIsPureFrontView && lastUsed3D) {
+            thresholds.frontMaxBodyAlignmentErrorDeg
+        } else {
+            thresholds.maxBodyAlignmentErrorDeg
+        }
+        if (bodyError != null && bodyError > maxBodyErr) {
             return FormCue.ALIGN_HIPS
         }
         if (activeSticky != null) {
@@ -287,42 +337,129 @@ class PushUpStateMachine(
 
         return when {
             left != null && right != null -> {
-                resetUpperFrontBaseline()
+                nonFrontFrameStreak = 0
+                if (phase == PushUpPhase.READY) {
+                    resetUpperFrontBaseline()
+                }
                 val rawAvgElbow = (left.elbowAngleDeg + right.elbowAngleDeg) / 2f
                 val frontResult = evaluateFrontFacingDepth(
                     screenLandmarks = screenLandmarks,
                     aspectRatio = aspectRatio,
                     rawElbowAngle = rawAvgElbow,
                 )
-                val combinedBodyErr = listOfNotNull(left.bodyErrorDeg, right.bodyErrorDeg)
-                    .takeIf { it.isNotEmpty() }
-                    ?.average()
-                    ?.toFloat()
+                val front3DBodyErr = if (frontResult.isPureFrontView && use3D) {
+                    computeFront3DBodyAlignmentError(
+                        worldLandmarks = measurement,
+                        screenLandmarks = screenLandmarks,
+                    )
+                } else {
+                    null
+                }
+                val combinedBodyErr = if (frontResult.isPureFrontView) {
+                    front3DBodyErr
+                } else {
+                    listOfNotNull(left.bodyErrorDeg, right.bodyErrorDeg)
+                        .takeIf { it.isNotEmpty() }
+                        ?.average()
+                        ?.toFloat()
+                }
+                val suppressBodyCheck = frontResult.isPureFrontView && front3DBodyErr == null
                 ArmMeasurement(
                     trackedSide = TrackedSide.BOTH,
                     elbowAngleDeg = frontResult.effectiveElbowDeg,
                     bodyErrorDeg = combinedBodyErr,
                     isFullBodyVisible = left.isFullBodyVisible || right.isFullBodyVisible,
                     avgConfidence = (left.avgConfidence + right.avgConfidence) / 2f,
-                    suppressBodyAlignmentCheck = frontResult.isPureFrontView,
+                    suppressBodyAlignmentCheck = suppressBodyCheck,
+                    isPureFrontView = frontResult.isPureFrontView,
                 )
             }
             left != null -> {
-                resetFrontBaseline()
-                resetUpperFrontBaseline()
+                nonFrontFrameStreak += 1
+                if ((phase == PushUpPhase.READY && nonFrontFrameStreak >= 6) || nonFrontFrameStreak >= 15) {
+                    resetFrontBaseline()
+                    resetUpperFrontBaseline()
+                }
                 left
             }
             right != null -> {
-                resetFrontBaseline()
-                resetUpperFrontBaseline()
+                nonFrontFrameStreak += 1
+                if ((phase == PushUpPhase.READY && nonFrontFrameStreak >= 6) || nonFrontFrameStreak >= 15) {
+                    resetFrontBaseline()
+                    resetUpperFrontBaseline()
+                }
                 right
             }
             else -> {
-                resetFrontBaseline()
+                nonFrontFrameStreak += 1
+                if ((phase == PushUpPhase.READY && nonFrontFrameStreak >= 6) || nonFrontFrameStreak >= 15) {
+                    resetFrontBaseline()
+                }
                 null
             }
         }
     }
+
+    /**
+     * Computes 3D center-spine alignment error (shoulder midpoint -> hip midpoint -> ankle/knee midpoint)
+     * for front-facing push-ups when 3D world landmarks are available and lower-body confidence is solid.
+     */
+    private fun computeFront3DBodyAlignmentError(
+        worldLandmarks: Map<LandmarkType, PoseLandmark>,
+        screenLandmarks: Map<LandmarkType, PoseLandmark>,
+    ): Float? {
+        val minLowerConf = thresholds.frontMinLowerBodyConfidence
+        val ls = worldLandmarks[LandmarkType.LEFT_SHOULDER] ?: return null
+        val rs = worldLandmarks[LandmarkType.RIGHT_SHOULDER] ?: return null
+        val shoulderMid = midpoint3D(ls, rs)
+
+        val lHip = worldLandmarks[LandmarkType.LEFT_HIP]?.takeIf {
+            (screenLandmarks[LandmarkType.LEFT_HIP]?.confidence ?: it.confidence) >= minLowerConf
+        }
+        val rHip = worldLandmarks[LandmarkType.RIGHT_HIP]?.takeIf {
+            (screenLandmarks[LandmarkType.RIGHT_HIP]?.confidence ?: it.confidence) >= minLowerConf
+        }
+        val hipMid = when {
+            lHip != null && rHip != null -> midpoint3D(lHip, rHip)
+            lHip != null -> lHip
+            rHip != null -> rHip
+            else -> return null
+        }
+
+        val lAnkle = worldLandmarks[LandmarkType.LEFT_ANKLE]?.takeIf {
+            (screenLandmarks[LandmarkType.LEFT_ANKLE]?.confidence ?: it.confidence) >= minLowerConf
+        }
+        val rAnkle = worldLandmarks[LandmarkType.RIGHT_ANKLE]?.takeIf {
+            (screenLandmarks[LandmarkType.RIGHT_ANKLE]?.confidence ?: it.confidence) >= minLowerConf
+        }
+        val lKnee = worldLandmarks[LandmarkType.LEFT_KNEE]?.takeIf {
+            (screenLandmarks[LandmarkType.LEFT_KNEE]?.confidence ?: it.confidence) >= minLowerConf
+        }
+        val rKnee = worldLandmarks[LandmarkType.RIGHT_KNEE]?.takeIf {
+            (screenLandmarks[LandmarkType.RIGHT_KNEE]?.confidence ?: it.confidence) >= minLowerConf
+        }
+
+        val tailMid = when {
+            lAnkle != null && rAnkle != null -> midpoint3D(lAnkle, rAnkle)
+            lAnkle != null -> lAnkle
+            rAnkle != null -> rAnkle
+            lKnee != null && rKnee != null -> midpoint3D(lKnee, rKnee)
+            lKnee != null -> lKnee
+            rKnee != null -> rKnee
+            else -> return null
+        }
+
+        val hipAngle = angleDegrees3D(shoulderMid, hipMid, tailMid)
+        return abs(180f - hipAngle)
+    }
+
+    private fun midpoint3D(a: PoseLandmark, b: PoseLandmark): PoseLandmark = PoseLandmark(
+        x = (a.x + b.x) / 2f,
+        y = (a.y + b.y) / 2f,
+        z = (a.z + b.z) / 2f,
+        visibility = minOf(a.visibility, b.visibility),
+        presence = minOf(a.presence, b.presence),
+    )
 
     /**
      * Close front-facing floor fallback: when your face is close in front of the camera,
@@ -375,6 +512,7 @@ class PushUpStateMachine(
                 isFullBodyVisible = false,
                 avgConfidence = (nose.confidence + ls.confidence + rs.confidence + le.confidence + re.confidence) / 5f,
                 suppressBodyAlignmentCheck = true,
+                isPureFrontView = true,
             )
         }
 
@@ -391,7 +529,7 @@ class PushUpStateMachine(
         val elbowRise = (topUpperElbowYBaseline ?: avgElbowY) - avgElbowY
         val elbowShift = abs(avgElbowY - (topUpperElbowYBaseline ?: avgElbowY))
 
-        val shouldersDroppedToPlantedElbows = shoulderDown >= 0.08f * shoulderSpan &&
+        val shouldersDroppedToPlantedElbows = shoulderDown >= 0.075f * shoulderSpan &&
             elbowShift <= shoulderDown * 0.75f + 0.06f
         val elbowsRaisedWithoutChestDrop = elbowRise > 0.16f * shoulderSpan &&
             shoulderDown < 0.06f * shoulderSpan
@@ -399,10 +537,10 @@ class PushUpStateMachine(
         val syntheticAngle = when {
             elbowsRaisedWithoutChestDrop -> 165f
             shouldersDroppedToPlantedElbows -> {
-                val t = ((dropFraction - 0.14f) / (0.40f - 0.14f)).coerceIn(0f, 1f)
-                156f - t * (156f - 86f)
+                val t = ((dropFraction - 0.10f) / (0.44f - 0.10f)).coerceIn(0f, 1f)
+                148f - t * (148f - 86f)
             }
-            phase != PushUpPhase.READY && dropFraction <= 0.12f -> 162f
+            phase != PushUpPhase.READY && dropFraction <= 0.11f -> 162f
             else -> 160f - dropFraction * 20f
         }
 
@@ -413,6 +551,7 @@ class PushUpStateMachine(
             isFullBodyVisible = false,
             avgConfidence = (nose.confidence + ls.confidence + rs.confidence + le.confidence + re.confidence) / 5f,
             suppressBodyAlignmentCheck = true,
+            isPureFrontView = true,
         )
     }
 
@@ -431,7 +570,7 @@ class PushUpStateMachine(
         val lw = screenLandmarks[LandmarkType.LEFT_WRIST]
         val rw = screenLandmarks[LandmarkType.RIGHT_WRIST]
         if (ls == null || rs == null || lw == null || rw == null) {
-            resetFrontBaseline()
+            if (phase == PushUpPhase.READY) resetFrontBaseline()
             return FrontDepthResult(effectiveElbowDeg = rawElbowAngle, isPureFrontView = false)
         }
 
@@ -441,7 +580,7 @@ class PushUpStateMachine(
         val isPureFrontView = horizShoulderSpan >= 0.13f
 
         if (!isFrontOrAngled) {
-            resetFrontBaseline()
+            if (phase == PushUpPhase.READY) resetFrontBaseline()
             return FrontDepthResult(effectiveElbowDeg = rawElbowAngle, isPureFrontView = false)
         }
 
@@ -460,7 +599,7 @@ class PushUpStateMachine(
             return FrontDepthResult(effectiveElbowDeg = rawElbowAngle, isPureFrontView = isPureFrontView)
         }
 
-        if (phase == PushUpPhase.READY && rawElbowAngle >= 145f && armDropRatio >= 0.25f) {
+        if (phase == PushUpPhase.READY && rawElbowAngle >= 146f && armDropRatio >= 0.25f) {
             val adaptRate = if (armDropRatio > curBaseline) 0.45f else 0.18f
             topArmDropBaseline = curBaseline + adaptRate * (armDropRatio - curBaseline)
             topShoulderYBaseline = topShoulderYBaseline?.let { it + adaptRate * (avgShoulderY - it) } ?: avgShoulderY
@@ -474,7 +613,7 @@ class PushUpStateMachine(
         val wristRise = (topWristYBaseline ?: avgWristY) - avgWristY
         val wristShift = abs(avgWristY - (topWristYBaseline ?: avgWristY))
         // Ensure shoulders dropped toward planted wrists (not hands lifted up while standing)
-        val wristsPlantedAndChestDropped = shoulderDown >= 0.09f * shoulderSpan &&
+        val wristsPlantedAndChestDropped = shoulderDown >= 0.075f * shoulderSpan &&
             wristShift <= shoulderDown * 0.75f + 0.06f
         val handsLiftedWithoutChestDrop = isPureFrontView &&
             wristRise > 0.20f * shoulderSpan &&
@@ -495,14 +634,14 @@ class PushUpStateMachine(
             val t = ((chestDropFraction - thresholds.frontDropStartFraction) /
                 (thresholds.frontDropBottomFraction - thresholds.frontDropStartFraction))
                 .coerceIn(0f, 1f)
-            val frontAngle = 152f - t * (152f - 86f)
+            val frontAngle = 148f - t * (148f - 86f)
             effectiveAngle = minOf(rawElbowAngle, frontAngle)
         } else if (
             phase != PushUpPhase.READY &&
             chestDropFraction <= thresholds.frontTopReturnFraction &&
             rawElbowAngle >= thresholds.frontTopMinElbowDeg
         ) {
-            // Chest returned to >= 88% of plank height with arms straight; allow clean top lock-out
+            // Chest returned to >= 89% of plank height with arms straight; allow clean top lock-out
             effectiveAngle = maxOf(rawElbowAngle, thresholds.topExtensionMinDeg + 2f)
         }
 
@@ -577,6 +716,7 @@ class PushUpStateMachine(
             isFullBodyVisible = hipValid && ankleValid && kneeValid,
             avgConfidence = avgConf,
             suppressBodyAlignmentCheck = false,
+            isPureFrontView = false,
         )
     }
 
@@ -597,6 +737,7 @@ class PushUpStateMachine(
         val isFullBodyVisible: Boolean,
         val avgConfidence: Float,
         val suppressBodyAlignmentCheck: Boolean,
+        val isPureFrontView: Boolean,
     )
 
     companion object {

@@ -52,6 +52,7 @@ enum class FormCue(val message: String, val isPositive: Boolean = false, val isW
     ALIGN_HIPS("Keep your hips aligned", isWarning = true),
     LOWER_CHEST("Lower your chest a little further", isWarning = true),
     EXTEND_ARMS("Extend your arms at the top", isWarning = true),
+    STOP_RESTING("Stop resting! Drop and finish your set!", isWarning = true),
     READY_POSITION("Top plank ready — lower to begin"),
     DESCEND_CONTROLLED("Lower chest with control"),
     PUSH_UP("Drive up to full extension"),

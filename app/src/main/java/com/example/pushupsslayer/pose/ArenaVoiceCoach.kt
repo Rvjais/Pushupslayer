@@ -6,6 +6,7 @@ import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import com.example.pushupsslayer.R
 import java.util.Locale
@@ -73,6 +74,22 @@ class ArenaVoiceCoach(context: Context) : TextToSpeech.OnInitListener {
                 selectDeepMaleVoice(engine)?.let { engine.voice = it }
                 engine.setPitch(0.82f)
                 engine.setSpeechRate(1.02f)
+                engine.setOnUtteranceProgressListener(
+                    object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) = Unit
+                        override fun onDone(utteranceId: String?) {
+                            if (utteranceId?.startsWith(DIALOGUE_UTTERANCE_PREFIX) == true) {
+                                runOnMain { completeActiveDialogue() }
+                            }
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            if (utteranceId?.startsWith(DIALOGUE_UTTERANCE_PREFIX) == true) {
+                                runOnMain { completeActiveDialogue() }
+                            }
+                        }
+                    },
+                )
                 isTtsReady = true
                 val queued = pendingRepText
                 val queuedAge = System.currentTimeMillis() - pendingRepTimestampMs
@@ -160,15 +177,15 @@ class ArenaVoiceCoach(context: Context) : TextToSpeech.OnInitListener {
             }
         }
 
-        // Fallback if resource failed to open: speak via TTS if ready and finish cleanly
+        // Fallback if resource is missing or failed to open: speak via TTS if ready and finish cleanly
         if (fallbackText.isNotBlank() && isTtsReady) {
             isDialoguePlaying = true
-            speakTtsInternal(fallbackText)
             runOnMain {
                 activeOnFinished = onFinished
                 mainHandler.removeCallbacks(safetyTimeoutRunnable)
-                mainHandler.postDelayed(safetyTimeoutRunnable, 2_800L)
+                mainHandler.postDelayed(safetyTimeoutRunnable, 5_500L)
             }
+            speakTtsInternal(fallbackText, prefix = DIALOGUE_UTTERANCE_PREFIX)
             return true
         }
         return false
@@ -187,6 +204,10 @@ class ArenaVoiceCoach(context: Context) : TextToSpeech.OnInitListener {
         "roast_posture_2" -> R.raw.roast_posture_2
         "roast_posture_3" -> R.raw.roast_posture_3
         "roast_posture_4" -> R.raw.roast_posture_4
+        "roast_rest_1" -> R.raw.roast_rest_1
+        "roast_rest_2" -> R.raw.roast_rest_2
+        "roast_rest_3" -> R.raw.roast_rest_3
+        "roast_rest_4" -> R.raw.roast_rest_4
         else -> 0
     }
 
@@ -200,9 +221,12 @@ class ArenaVoiceCoach(context: Context) : TextToSpeech.OnInitListener {
         callback?.invoke()
     }
 
-    private fun speakTtsInternal(text: String) {
+    private fun speakTtsInternal(
+        text: String,
+        prefix: String = "arena_coach_",
+    ) {
         val engine = tts ?: return
-        val utteranceId = "arena_coach_${utteranceCounter.incrementAndGet()}"
+        val utteranceId = "$prefix${utteranceCounter.incrementAndGet()}"
         runCatching {
             engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         }
@@ -281,6 +305,7 @@ class ArenaVoiceCoach(context: Context) : TextToSpeech.OnInitListener {
     }
 
     companion object {
+        private const val DIALOGUE_UTTERANCE_PREFIX = "arena_dialogue_"
         private val KNOWN_MALE_VOICE_HINTS = listOf(
             "iol", "iom", "tpd", "tpf", "gbd", "rjs", "fis", "iog", "ioh",
         )

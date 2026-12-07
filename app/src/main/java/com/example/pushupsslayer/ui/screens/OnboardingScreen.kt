@@ -2,8 +2,9 @@ package com.example.pushupsslayer.ui.screens
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,17 +27,15 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonAdd
-import androidx.compose.material.icons.rounded.Sensors
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,7 +46,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -55,7 +59,6 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.pushupsslayer.R
-import com.example.pushupsslayer.domain.model.BackendConnectionState
 import com.example.pushupsslayer.ui.ArenaUiState
 import com.example.pushupsslayer.ui.components.ChamferedCrimsonButton
 import com.example.pushupsslayer.ui.components.ChamferedPanel
@@ -65,8 +68,8 @@ import com.example.pushupsslayer.ui.components.IronArenaTitleText
 import com.example.pushupsslayer.ui.components.MoltenProgressBar
 import com.example.pushupsslayer.ui.components.OrnateRpgDivider
 import com.example.pushupsslayer.ui.components.RpgTextField
-import com.example.pushupsslayer.ui.components.StatusBadge
 import com.example.pushupsslayer.ui.components.VolcanicWarriorBackdrop
+import com.example.pushupsslayer.ui.components.chamferedShape
 import com.example.pushupsslayer.ui.theme.ArenaColors
 import com.example.pushupsslayer.ui.theme.PushupsSlayerTheme
 import kotlinx.coroutines.delay
@@ -146,17 +149,20 @@ fun OnboardingScreen(
     onUsernameChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
     onToggleSignUp: (Boolean) -> Unit,
-    onBackendUrlChange: (String) -> Unit,
-    onCheckBackend: () -> Unit,
     onEnterArena: () -> Unit,
+    onGoogleSignIn: () -> Unit = {},
     onOpenForgotPassword: () -> Unit,
     onDismissForgotPassword: () -> Unit,
 ) {
     var passwordVisible by remember { mutableStateOf(false) }
-    var showServerDrawer by remember { mutableStateOf(false) }
+    var showGoogleSignInNotice by remember { mutableStateOf(false) }
 
     if (state.isForgotPasswordOpen) {
         ForgotPasswordDialog(onDismiss = onDismissForgotPassword)
+    }
+
+    if (showGoogleSignInNotice) {
+        GoogleSignInNoticeDialog(onDismiss = { showGoogleSignInNotice = false })
     }
 
     Scaffold(
@@ -176,31 +182,12 @@ fun OnboardingScreen(
                     .consumeWindowInsets(innerPadding)
                     .imePadding()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 22.dp, vertical = 14.dp),
+                    .padding(horizontal = 22.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    when (val conn = state.backendState) {
-                        BackendConnectionState.Unchecked -> StatusBadge("READY TO SIGN IN", ArenaColors.TextSecondary)
-                        BackendConnectionState.Checking -> StatusBadge("CHECKING...", ArenaColors.Warning)
-                        is BackendConnectionState.Connected -> StatusBadge("ONLINE (${conn.status})", ArenaColors.Success)
-                        is BackendConnectionState.Offline -> StatusBadge("BACKEND OFFLINE", ArenaColors.Warning)
-                    }
-                    IconButton(onClick = { showServerDrawer = !showServerDrawer }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Settings,
-                            contentDescription = "Server settings",
-                            tint = ArenaColors.TextSecondary,
-                        )
-                    }
-                }
-
-                IronArenaCrest(size = 84.dp)
+                Spacer(modifier = Modifier.height(14.dp))
+                IronArenaCrest(size = 88.dp)
                 IronArenaTitleText(
                     text = state.brand.appName,
                     fontSize = 31.sp,
@@ -211,6 +198,8 @@ fun OnboardingScreen(
                     color = ArenaColors.TextSecondary,
                     letterSpacing = 1.8.sp,
                 )
+
+                Spacer(modifier = Modifier.height(4.dp))
 
                 RpgTextField(
                     value = state.usernameInput,
@@ -260,6 +249,15 @@ fun OnboardingScreen(
 
                 OrnateRpgDivider(label = "OR")
 
+                GoogleSignInButton(
+                    text = if (state.isSignUpMode) "SIGN UP WITH GOOGLE" else "CONTINUE WITH GOOGLE",
+                    enabled = !state.isAuthenticating,
+                    onClick = {
+                        onGoogleSignIn()
+                        showGoogleSignInNotice = true
+                    },
+                )
+
                 ChamferedSteelButton(
                     text = if (state.isSignUpMode) "BACK TO LOGIN" else "SIGN UP",
                     leadingIcon = if (state.isSignUpMode) Icons.AutoMirrored.Rounded.Login else Icons.Rounded.PersonAdd,
@@ -270,7 +268,7 @@ fun OnboardingScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .clickable(onClick = onOpenForgotPassword)
-                        .padding(vertical = 2.dp),
+                        .padding(vertical = 4.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Key,
@@ -285,62 +283,134 @@ fun OnboardingScreen(
                         color = ArenaColors.TextSecondary,
                     )
                 }
-
-                if (showServerDrawer) {
-                    ChamferedPanel(showTopTrim = true) {
-                        Text(
-                            text = "BACKEND SERVER ENDPOINT",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = ArenaColors.TextPrimary,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilterChip(
-                                selected = state.backendUrl == "https://pushup-slayer-backend.onrender.com",
-                                onClick = { onBackendUrlChange("https://pushup-slayer-backend.onrender.com") },
-                                label = { Text("Render (Live)") },
-                            )
-                            FilterChip(
-                                selected = state.backendUrl == "http://127.0.0.1:8080",
-                                onClick = { onBackendUrlChange("http://127.0.0.1:8080") },
-                                label = { Text("USB (127.0.0.1)") },
-                            )
-                            FilterChip(
-                                selected = state.backendUrl == "http://10.0.2.2:8080",
-                                onClick = { onBackendUrlChange("http://10.0.2.2:8080") },
-                                label = { Text("Emulator (10.0.2.2)") },
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        RpgTextField(
-                            value = state.backendUrl,
-                            onValueChange = onBackendUrlChange,
-                            placeholder = "https://pushup-slayer-backend.onrender.com",
-                            leadingIcon = Icons.Rounded.Sensors,
-                        )
-                        if (state.backendState is BackendConnectionState.Offline) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Offline: ${state.backendState.reason}. Check your backend URL or internet connection.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = ArenaColors.Warning,
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        ChamferedSteelButton(
-                            text = "PING /HEALTH",
-                            leadingIcon = Icons.Rounded.Sensors,
-                            onClick = onCheckBackend,
-                            enabled = state.backendState !is BackendConnectionState.Checking,
-                        )
-                    }
-                }
             }
         }
     }
+}
+
+@Composable
+fun GoogleSignInButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val shape = chamferedShape(10.dp)
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp),
+        shape = shape,
+        color = Color(0xFFF8FAFC),
+        contentColor = Color(0xFF1F2937),
+        border = BorderStroke(1.5.dp, Color(0xFFD1D5DB)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            GoogleLogoMark(modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF111827),
+                letterSpacing = 1.0.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun GoogleLogoMark(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val diameter = size.minDimension
+        val strokeWidth = diameter * 0.21f
+        val inset = strokeWidth / 2f
+        val arcSize = Size(diameter - strokeWidth, diameter - strokeWidth)
+        val topLeft = Offset(inset, inset)
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
+
+        // Red (top)
+        drawArc(
+            color = Color(0xFFEA4335),
+            startAngle = 205f,
+            sweepAngle = 115f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke,
+        )
+        // Yellow (left)
+        drawArc(
+            color = Color(0xFFFBBC05),
+            startAngle = 140f,
+            sweepAngle = 68f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke,
+        )
+        // Green (bottom)
+        drawArc(
+            color = Color(0xFF34A853),
+            startAngle = 42f,
+            sweepAngle = 100f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke,
+        )
+        // Blue (right lower arc)
+        drawArc(
+            color = Color(0xFF4285F4),
+            startAngle = -5f,
+            sweepAngle = 50f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke,
+        )
+        // Blue horizontal crossbar of the "G"
+        val cy = size.height / 2f
+        drawLine(
+            color = Color(0xFF4285F4),
+            start = Offset(size.width * 0.50f, cy),
+            end = Offset(size.width - inset * 0.6f, cy),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Butt,
+        )
+    }
+}
+
+@Composable
+private fun GoogleSignInNoticeDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ArenaColors.Surface,
+        titleContentColor = ArenaColors.TextPrimary,
+        textContentColor = ArenaColors.TextSecondary,
+        title = {
+            Text(text = "GOOGLE SIGN-IN", style = MaterialTheme.typography.titleLarge)
+        },
+        text = {
+            Text(
+                text = "Google Sign-In will be enabled soon. Please sign in or create an account with your username and password for now.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("OK", color = ArenaColors.Primary)
+            }
+        },
+    )
 }
 
 @Composable
@@ -360,7 +430,7 @@ private fun ForgotPasswordDialog(onDismiss: () -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = if (submitted) {
-                        "Password reset emails are not configured on this server yet. Please contact your server administrator or sign up with a new warrior account."
+                        "Password reset requests are handled by support. Please sign up with a new warrior account or contact support."
                     } else {
                         "Enter your username or email to request a password reset."
                     },
@@ -417,9 +487,8 @@ private fun OnboardingScreenPreview() {
             onUsernameChange = {},
             onPasswordChange = {},
             onToggleSignUp = {},
-            onBackendUrlChange = {},
-            onCheckBackend = {},
             onEnterArena = {},
+            onGoogleSignIn = {},
             onOpenForgotPassword = {},
             onDismissForgotPassword = {},
         )

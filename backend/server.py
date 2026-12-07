@@ -407,6 +407,29 @@ class BackendDatabase:
                         word TEXT NOT NULL,
                         created_at BIGINT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS matchmaking_queue (
+                        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                        duration_sec INTEGER NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'waiting',
+                        match_id TEXT,
+                        last_seen_at BIGINT NOT NULL,
+                        created_at BIGINT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS live_matches (
+                        id TEXT PRIMARY KEY,
+                        player1_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        player2_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        duration_sec INTEGER NOT NULL,
+                        player1_reps INTEGER NOT NULL DEFAULT 0,
+                        player2_reps INTEGER NOT NULL DEFAULT 0,
+                        player1_finished INTEGER NOT NULL DEFAULT 0,
+                        player2_finished INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        created_at BIGINT NOT NULL,
+                        updated_at BIGINT NOT NULL
+                    );
                     """
                 )
             else:
@@ -513,6 +536,32 @@ class BackendDatabase:
                         id TEXT PRIMARY KEY,
                         word TEXT NOT NULL,
                         created_at INTEGER NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS matchmaking_queue (
+                        user_id INTEGER PRIMARY KEY,
+                        duration_sec INTEGER NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'waiting',
+                        match_id TEXT,
+                        last_seen_at INTEGER NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                    );
+
+                    CREATE TABLE IF NOT EXISTS live_matches (
+                        id TEXT PRIMARY KEY,
+                        player1_id INTEGER NOT NULL,
+                        player2_id INTEGER NOT NULL,
+                        duration_sec INTEGER NOT NULL,
+                        player1_reps INTEGER NOT NULL DEFAULT 0,
+                        player2_reps INTEGER NOT NULL DEFAULT 0,
+                        player1_finished INTEGER NOT NULL DEFAULT 0,
+                        player2_finished INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        FOREIGN KEY (player1_id) REFERENCES users(id) ON DELETE CASCADE,
+                        FOREIGN KEY (player2_id) REFERENCES users(id) ON DELETE CASCADE
                     );
                     """
                 )
@@ -1243,6 +1292,157 @@ class BackendDatabase:
                 },
             )
 
+    def _serialize_live_match(self, cur: _CompatCursor, match_row: Any, viewer_id: int) -> dict[str, Any]:
+        is_p1 = match_row["player1_id"] == viewer_id
+        opp_id = match_row["player2_id"] if is_p1 else match_row["player1_id"]
+        opp_row = cur.execute("SELECT username, display_name, level, rating FROM users WHERE id = ?", (opp_id,)).fetchone()
+        opponent = (
+            {
+                "username": opp_row["username"],
+                "displayName": opp_row["display_name"],
+                "level": opp_row["level"],
+                "rating": opp_row["rating"],
+            }
+            if opp_row
+            else {"username": "Challenger", "displayName": "Challenger", "level": 1, "rating": 1200}
+        )
+        return {
+            "matchId": match_row["id"],
+            "durationSec": match_row["duration_sec"],
+            "status": match_row["status"],
+            "opponent": opponent,
+            "myReps": match_row["player1_reps"] if is_p1 else match_row["player2_reps"],
+            "opponentReps": match_row["player2_reps"] if is_p1 else match_row["player1_reps"],
+            "opponentFinished": bool(match_row["player2_finished"] if is_p1 else match_row["player1_finished"]),
+        }
+
+    def join_matchmaking(self, user_id: int, duration_sec: int) -> tuple[int, dict[str, Any]]:
+        dur = max(15, int(duration_sec or 60))
+        now = int(time.time())
+        with self._session(write=True) as cur:
+            # Purge stale waiting entries (no heartbeat for > 90s)
+            cur.execute("DELETE FROM matchmaking_queue WHERE status = 'waiting' AND last_seen_at < ?", (now - 90,))
+            # Clear any previous queue row of caller before re-evaluating
+            cur.execute("DELETE FROM matchmaking_queue WHERE user_id = ?", (user_id,))
+
+            waiting_opp = cur.execute(
+                """
+                SELECT * FROM matchmaking_queue
+                WHERE status = 'waiting' AND duration_sec = ? AND user_id != ?
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (dur, user_id),
+            ).fetchone()
+
+            if waiting_opp:
+                match_id = f"duel_{secrets.token_hex(6)}"
+                opp_id = waiting_opp["user_id"]
+                cur.execute(
+                    """
+                    INSERT INTO live_matches (
+                        id, player1_id, player2_id, duration_sec,
+                        player1_reps, player2_reps, player1_finished, player2_finished,
+                        status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?)
+                    """,
+                    (match_id, opp_id, user_id, dur, now, now),
+                )
+                cur.execute(
+                    "UPDATE matchmaking_queue SET status = 'matched', match_id = ?, last_seen_at = ? WHERE user_id = ?",
+                    (match_id, now, opp_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO matchmaking_queue (user_id, duration_sec, status, match_id, last_seen_at, created_at)
+                    VALUES (?, ?, 'matched', ?, ?, ?)
+                    """,
+                    (user_id, dur, match_id, now, now),
+                )
+                mrow = cur.execute("SELECT * FROM live_matches WHERE id = ?", (match_id,)).fetchone()
+                return (HTTPStatus.OK, {"status": "matched", "match": self._serialize_live_match(cur, mrow, user_id)})
+
+            cur.execute(
+                """
+                INSERT INTO matchmaking_queue (user_id, duration_sec, status, match_id, last_seen_at, created_at)
+                VALUES (?, ?, 'waiting', NULL, ?, ?)
+                """,
+                (user_id, dur, now, now),
+            )
+            cnt_row = cur.execute(
+                "SELECT COUNT(*) AS cnt FROM matchmaking_queue WHERE status = 'waiting' AND duration_sec = ?",
+                (dur,),
+            ).fetchone()
+            waiting_count = int(cnt_row["cnt"]) if cnt_row else 1
+            return (HTTPStatus.OK, {"status": "searching", "durationSec": dur, "waitingCount": waiting_count})
+
+    def get_matchmaking_status(self, user_id: int) -> tuple[int, dict[str, Any]]:
+        now = int(time.time())
+        with self._session(write=True) as cur:
+            cur.execute("DELETE FROM matchmaking_queue WHERE status = 'waiting' AND last_seen_at < ?", (now - 90,))
+            row = cur.execute("SELECT * FROM matchmaking_queue WHERE user_id = ?", (user_id,)).fetchone()
+            if not row:
+                return (HTTPStatus.OK, {"status": "idle"})
+            if row["status"] == "matched" and row["match_id"]:
+                mrow = cur.execute("SELECT * FROM live_matches WHERE id = ?", (row["match_id"],)).fetchone()
+                if mrow:
+                    return (HTTPStatus.OK, {"status": "matched", "match": self._serialize_live_match(cur, mrow, user_id)})
+                return (HTTPStatus.OK, {"status": "idle"})
+            # Heartbeat so player can wait as long as they want until another joins or they quit
+            cur.execute("UPDATE matchmaking_queue SET last_seen_at = ? WHERE user_id = ?", (now, user_id))
+            cnt_row = cur.execute(
+                "SELECT COUNT(*) AS cnt FROM matchmaking_queue WHERE status = 'waiting' AND duration_sec = ?",
+                (row["duration_sec"],),
+            ).fetchone()
+            waiting_count = int(cnt_row["cnt"]) if cnt_row else 1
+            return (
+                HTTPStatus.OK,
+                {"status": "searching", "durationSec": row["duration_sec"], "waitingCount": waiting_count},
+            )
+
+    def cancel_matchmaking(self, user_id: int) -> tuple[int, dict[str, Any]]:
+        with self._session(write=True) as cur:
+            cur.execute("DELETE FROM matchmaking_queue WHERE user_id = ?", (user_id,))
+        return (HTTPStatus.OK, {"status": "cancelled"})
+
+    def update_live_match_progress(
+        self,
+        user_id: int,
+        match_id: str,
+        reps: int,
+        finished: bool,
+    ) -> tuple[int, dict[str, Any]]:
+        now = int(time.time())
+        clean_reps = max(0, int(reps))
+        with self._session(write=True) as cur:
+            mrow = cur.execute("SELECT * FROM live_matches WHERE id = ?", (match_id,)).fetchone()
+            if not mrow or (mrow["player1_id"] != user_id and mrow["player2_id"] != user_id):
+                return (HTTPStatus.NOT_FOUND, {"error": "Live match not found"})
+            is_p1 = mrow["player1_id"] == user_id
+            if is_p1:
+                p1_reps = max(mrow["player1_reps"], clean_reps)
+                p1_fin = 1 if (mrow["player1_finished"] or finished) else 0
+                p2_reps = mrow["player2_reps"]
+                p2_fin = mrow["player2_finished"]
+            else:
+                p1_reps = mrow["player1_reps"]
+                p1_fin = mrow["player1_finished"]
+                p2_reps = max(mrow["player2_reps"], clean_reps)
+                p2_fin = 1 if (mrow["player2_finished"] or finished) else 0
+            next_status = "completed" if (p1_fin and p2_fin) else "active"
+            cur.execute(
+                """
+                UPDATE live_matches
+                SET player1_reps = ?, player2_reps = ?, player1_finished = ?, player2_finished = ?,
+                    status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (p1_reps, p2_reps, p1_fin, p2_fin, next_status, now, match_id),
+            )
+            cur.execute("DELETE FROM matchmaking_queue WHERE user_id = ?", (user_id,))
+            updated = cur.execute("SELECT * FROM live_matches WHERE id = ?", (match_id,)).fetchone()
+            return (HTTPStatus.OK, {"match": self._serialize_live_match(cur, updated, user_id)})
+
 
 class PushUpSlayerHandler(BaseHTTPRequestHandler):
     server_version = "PushUpSlayer/0.4"
@@ -1355,6 +1555,14 @@ class PushUpSlayerHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"rows": db.get_leaderboard(tab, viewer_id)})
             return
 
+        if path == "/matchmaking/status":
+            if not viewer:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Authentication required"})
+                return
+            status, payload = db.get_matchmaking_status(viewer["id"])
+            self._send_json(status, payload)
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
 
     def do_POST(self) -> None:
@@ -1421,6 +1629,27 @@ class PushUpSlayerHandler(BaseHTTPRequestHandler):
 
         if path == "/matches/complete":
             status, payload = db.complete_match(viewer["id"], body)
+            self._send_json(status, payload)
+            return
+
+        if path == "/matchmaking/join":
+            status, payload = db.join_matchmaking(viewer["id"], int(body.get("durationSec", 60)))
+            self._send_json(status, payload)
+            return
+
+        if path == "/matchmaking/cancel":
+            status, payload = db.cancel_matchmaking(viewer["id"])
+            self._send_json(status, payload)
+            return
+
+        if path.startswith("/matches/live/") and path.endswith("/progress"):
+            match_id = unquote(path[len("/matches/live/"):-len("/progress")])
+            status, payload = db.update_live_match_progress(
+                viewer["id"],
+                match_id,
+                int(body.get("reps", 0)),
+                bool(body.get("finished", False)),
+            )
             self._send_json(status, payload)
             return
 

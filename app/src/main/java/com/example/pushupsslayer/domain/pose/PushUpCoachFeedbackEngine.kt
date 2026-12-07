@@ -38,20 +38,26 @@ class PushUpCoachFeedbackEngine(
     private val minGapAfterDialogueMs: Long = 600L,
     private val postureFixStableMs: Long = 250L,
     private val repGraceWindowMs: Long = 1_000L,
+    private val midSetRestThresholdMs: Long = 7_000L,
+    private val midSetRestRepeatCooldownMs: Long = 10_000L,
 ) {
     private var lastRepCount: Int = 0
     private var lastRejectedAttempts: Int = 0
     private var lastRepTimestampMs: Long = -10_000L
     private var lastRoastTimestampMs: Long = -10_000L
     private var lastHipRoastTimestampMs: Long = -10_000L
+    private var lastRestRoastTimestampMs: Long = -10_000L
     private var lastDialogueEndedMs: Long = -10_000L
     private var isDialoguePlaying: Boolean = false
     private var awaitingPostureFix: Boolean = false
     private var alignHipsBadSinceMs: Long? = null
     private var goodPostureSinceMs: Long? = null
+    private var lastActivityMs: Long? = null
+    private var lastObservedPhase: PushUpPhase? = null
     private var shallowRoastIdx: Int = 0
     private var lockoutRoastIdx: Int = 0
     private var postureRoastIdx: Int = 0
+    private var restRoastIdx: Int = 0
 
     fun reset() {
         lastRepCount = 0
@@ -59,14 +65,18 @@ class PushUpCoachFeedbackEngine(
         lastRepTimestampMs = -10_000L
         lastRoastTimestampMs = -10_000L
         lastHipRoastTimestampMs = -10_000L
+        lastRestRoastTimestampMs = -10_000L
         lastDialogueEndedMs = -10_000L
         isDialoguePlaying = false
         awaitingPostureFix = false
         alignHipsBadSinceMs = null
         goodPostureSinceMs = null
+        lastActivityMs = null
+        lastObservedPhase = null
         shallowRoastIdx = 0
         lockoutRoastIdx = 0
         postureRoastIdx = 0
+        restRoastIdx = 0
     }
 
     fun onDialogueFinished(nowMs: Long) {
@@ -79,6 +89,16 @@ class PushUpCoachFeedbackEngine(
     fun evaluate(eval: PoseEvaluation, nowMs: Long): CoachFeedbackEvent? {
         if (eval.repCount < lastRepCount) {
             reset()
+        }
+
+        if (lastActivityMs == null) {
+            lastActivityMs = nowMs
+            lastObservedPhase = eval.phase
+        }
+
+        if (eval.trackedSide != TrackedSide.NONE && eval.phase != lastObservedPhase) {
+            lastObservedPhase = eval.phase
+            lastActivityMs = nowMs
         }
 
         // Continuously monitor whether posture was fixed (even while a dialogue is playing)
@@ -99,6 +119,8 @@ class PushUpCoachFeedbackEngine(
             lastRepCount = eval.repCount
             lastRejectedAttempts = eval.rejectedAttempts
             lastRepTimestampMs = nowMs
+            lastActivityMs = nowMs
+            lastObservedPhase = eval.phase
             alignHipsBadSinceMs = null
             awaitingPostureFix = false
             return CoachFeedbackEvent.RepCounted(
@@ -110,6 +132,9 @@ class PushUpCoachFeedbackEngine(
 
         // 2. Never interrupt or queue a second dialogue until the current one finishes in full
         if (isDialoguePlaying) {
+            if (eval.rejectedAttempts > lastRejectedAttempts) {
+                lastActivityMs = nowMs
+            }
             lastRejectedAttempts = eval.rejectedAttempts
             return null
         }
@@ -119,6 +144,7 @@ class PushUpCoachFeedbackEngine(
         // 3. Rejected half-rep or incomplete lockout
         if (eval.rejectedAttempts > lastRejectedAttempts) {
             lastRejectedAttempts = eval.rejectedAttempts
+            lastActivityMs = nowMs
             val sinceLastRoast = nowMs - lastRoastTimestampMs
             val sinceLastRep = nowMs - lastRepTimestampMs
             if (
@@ -164,6 +190,26 @@ class PushUpCoachFeedbackEngine(
             }
         }
 
+        // 5. Mid-set resting / stalling detection: curse the user if they stop pushing before finishing the set
+        val idleMs = nowMs - (lastActivityMs ?: nowMs)
+        val isActivelyMoving = eval.trackedSide != TrackedSide.NONE &&
+            (eval.phase == PushUpPhase.DESCENDING || eval.phase == PushUpPhase.ASCENDING)
+        if (
+            !isActivelyMoving &&
+            eval.activeCue != FormCue.ALIGN_HIPS &&
+            idleMs >= midSetRestThresholdMs &&
+            sinceDialogueEnded >= minGapAfterDialogueMs &&
+            (nowMs - lastRoastTimestampMs) >= roastCooldownMs &&
+            (nowMs - lastRestRoastTimestampMs) >= midSetRestRepeatCooldownMs &&
+            (nowMs - lastRepTimestampMs) >= midSetRestThresholdMs
+        ) {
+            lastRestRoastTimestampMs = nowMs
+            lastRoastTimestampMs = nowMs
+            lastActivityMs = nowMs
+            isDialoguePlaying = true
+            return buildRoastEvent(FormCue.STOP_RESTING)
+        }
+
         return null
     }
 
@@ -185,6 +231,11 @@ class PushUpCoachFeedbackEngine(
                 lockoutRoastIdx += 1
                 Triple(LOCKOUT_ROASTS, "roast_lockout", i)
             }
+            FormCue.STOP_RESTING -> {
+                val i = restRoastIdx % RESTING_ROASTS.size
+                restRoastIdx += 1
+                Triple(RESTING_ROASTS, "roast_rest", i)
+            }
             else -> {
                 val i = postureRoastIdx % POSTURE_ROASTS.size
                 postureRoastIdx += 1
@@ -195,6 +246,7 @@ class PushUpCoachFeedbackEngine(
             FormCue.LOWER_CHEST -> "WEAK HALF-REP REJECTED"
             FormCue.EXTEND_ARMS -> "INCOMPLETE LOCKOUT"
             FormCue.ALIGN_HIPS -> "BAD POSTURE DETECTED"
+            FormCue.STOP_RESTING -> "WEAKNESS DETECTED — KEEP MOVING"
             else -> "FORM WARNING"
         }
         return CoachFeedbackEvent.PostureRoast(
@@ -225,6 +277,13 @@ class PushUpCoachFeedbackEngine(
             "Fix that posture! Stop worming the floor and hold a real plank!",
             "Weak core! Keep your body straight or get out of the arena!",
             "Terrible form! Lift your hips and stop embarrassing yourself!",
+        )
+
+        val RESTING_ROASTS = listOf(
+            "Who told you to rest?! Pathetic! Finish the set right now!",
+            "Already quitting? Weak! Drop down and earn the rest of those reps!",
+            "Stop stalling like a coward! Pain means you're weak—keep pushing!",
+            "Resting mid-set is for losers! Move your chest or leave the arena!",
         )
     }
 }

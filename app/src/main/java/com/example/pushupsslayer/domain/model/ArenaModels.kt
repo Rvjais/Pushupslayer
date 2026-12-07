@@ -20,6 +20,7 @@ enum class LeaderboardTab(val label: String) {
 enum class MatchMode(val label: String) {
     SOLO_PACE("Pace Bot"),
     FRIEND_CHALLENGE("Challenge Friend"),
+    FIND_CHALLENGER("Find Challenger"),
 }
 
 enum class StoryDifficulty(val label: String) {
@@ -271,6 +272,22 @@ data class MatchResultSummary(
     val previewCoinsEarned: Int
         get() = (validReps * 8).coerceAtLeast(if (validReps > 0) 25 else 0) + if (storyPassed) bonusCoinsReward else 0
 }
+
+data class LiveDuelOpponent(
+    val username: String,
+    val displayName: String,
+    val level: Int,
+    val rating: Int,
+)
+
+data class LiveDuelSession(
+    val matchId: String,
+    val durationSec: Int,
+    val opponent: LiveDuelOpponent,
+    val myReps: Int = 0,
+    val opponentReps: Int = 0,
+    val opponentFinished: Boolean = false,
+)
 
 object BadgeEvaluator {
     fun evaluateUnlocked(

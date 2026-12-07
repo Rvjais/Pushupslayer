@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -41,9 +42,9 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.SportsMma
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Whatshot
 import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -90,7 +92,6 @@ import com.example.pushupsslayer.ui.ArenaUiState
 import com.example.pushupsslayer.ui.components.ArenaForgeBackdrop
 import com.example.pushupsslayer.ui.components.AvatarMedallion
 import com.example.pushupsslayer.ui.components.ChamferedPanel
-import com.example.pushupsslayer.ui.components.ChamferedSteelButton
 import com.example.pushupsslayer.ui.components.EmberGoldText
 import com.example.pushupsslayer.ui.components.ExerciseSilhouetteGlyph
 import com.example.pushupsslayer.ui.components.ForgedSteelText
@@ -723,7 +724,17 @@ fun CompeteScreen(
     onSelectMatchMode: (MatchMode) -> Unit,
     onSelectFriend: (String) -> Unit,
     onOpenCameraProof: () -> Unit,
+    onStartFindChallenger: () -> Unit = {},
+    onCancelFindChallenger: () -> Unit = {},
 ) {
+    if (state.isSearchingChallenger) {
+        FindChallengerDialog(
+            durationSec = state.selectedDurationSec,
+            waitSec = state.challengerWaitSec,
+            errorMessage = state.challengerSearchError,
+            onQuit = onCancelFindChallenger,
+        )
+    }
     ArenaForgeBackdrop(reducedMotion = state.reducedMotion) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -854,7 +865,10 @@ fun CompeteScreen(
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         MatchMode.entries.forEach { mode ->
                             val selected = state.selectedMatchMode == mode
                             FilterChip(
@@ -862,10 +876,10 @@ fun CompeteScreen(
                                 onClick = { onSelectMatchMode(mode) },
                                 leadingIcon = {
                                     Icon(
-                                        imageVector = if (mode == MatchMode.SOLO_PACE) {
-                                            Icons.Rounded.SmartToy
-                                        } else {
-                                            Icons.Rounded.SportsMma
+                                        imageVector = when (mode) {
+                                            MatchMode.SOLO_PACE -> Icons.Rounded.SmartToy
+                                            MatchMode.FRIEND_CHALLENGE -> Icons.Rounded.SportsMma
+                                            MatchMode.FIND_CHALLENGER -> Icons.Rounded.PersonSearch
                                         },
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp),
@@ -910,6 +924,13 @@ fun CompeteScreen(
                                 }
                             }
                         }
+                    } else if (state.selectedMatchMode == MatchMode.FIND_CHALLENGER) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Matches you in real time with another warrior searching for a ${state.selectedDurationSec}s push-up battle. Wait as long as you want or quit anytime.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ArenaColors.EmberGold,
+                        )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
@@ -921,16 +942,101 @@ fun CompeteScreen(
             }
 
             item {
+                val isFindMode = state.selectedMatchMode == MatchMode.FIND_CHALLENGER
                 RpgArmorButton(
-                    text = "START BATTLE",
+                    text = if (isFindMode) "FIND CHALLENGER" else "START BATTLE",
                     variant = RpgButtonVariant.GOLD,
-                    leadingIcon = Icons.Rounded.PlayArrow,
-                    onClick = onOpenCameraProof,
+                    leadingIcon = if (isFindMode) Icons.Rounded.PersonSearch else Icons.Rounded.PlayArrow,
+                    onClick = {
+                        if (isFindMode) onStartFindChallenger() else onOpenCameraProof()
+                    },
                     height = 54.dp,
                 )
             }
         }
     }
+}
+
+@Composable
+private fun FindChallengerDialog(
+    durationSec: Int,
+    waitSec: Int,
+    errorMessage: String?,
+    onQuit: () -> Unit,
+) {
+    val mm = waitSec / 60
+    val ss = waitSec % 60
+    AlertDialog(
+        onDismissRequest = onQuit,
+        containerColor = ArenaColors.Surface,
+        titleContentColor = ArenaColors.TextPrimary,
+        textContentColor = ArenaColors.TextSecondary,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PersonSearch,
+                    contentDescription = null,
+                    tint = ArenaColors.EmberGold,
+                )
+                Text(
+                    text = "FINDING CHALLENGER",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(ArenaColors.Background)
+                        .border(1.5.dp, ArenaColors.Primary, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        color = ArenaColors.EmberGold,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(44.dp),
+                    )
+                }
+                StatusBadge(
+                    text = "${durationSec}s PUSH-UPS • WAITING %02d:%02d".format(mm, ss),
+                    color = ArenaColors.EmberGold,
+                )
+                Text(
+                    text = "Looking for another warrior searching at the same time. Stay here as long as you want until a challenger joins, or quit anytime.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ArenaColors.TextSecondary,
+                    textAlign = TextAlign.Center,
+                )
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ArenaColors.Warning,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            RpgArmorButton(
+                text = "QUIT SEARCH",
+                variant = RpgButtonVariant.CRIMSON,
+                leadingIcon = Icons.Rounded.Close,
+                onClick = onQuit,
+                height = 46.dp,
+            )
+        },
+    )
 }
 
 @Composable
@@ -1786,8 +1892,7 @@ fun SettingsDialog(
     onReducedMotionChanged: (Boolean) -> Unit,
     onHapticsChanged: (Boolean) -> Unit,
     onVoiceCoachChanged: (Boolean) -> Unit,
-    onBackendUrlChange: (String) -> Unit,
-    onCheckBackend: () -> Unit,
+    onLogout: () -> Unit = {},
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1835,51 +1940,21 @@ fun SettingsDialog(
                         colors = SwitchDefaults.colors(checkedTrackColor = ArenaColors.Primary),
                     )
                 }
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
-                        FilterChip(
-                            selected = state.backendUrl == "https://pushup-slayer-backend.onrender.com",
-                            onClick = { onBackendUrlChange("https://pushup-slayer-backend.onrender.com") },
-                            label = { Text("Render (Live)") },
-                        )
-                    }
-                    item {
-                        FilterChip(
-                            selected = state.backendUrl == "http://127.0.0.1:8080",
-                            onClick = { onBackendUrlChange("http://127.0.0.1:8080") },
-                            label = { Text("USB (127.0.0.1)") },
-                        )
-                    }
-                    item {
-                        FilterChip(
-                            selected = state.backendUrl == "http://10.0.2.2:8080",
-                            onClick = { onBackendUrlChange("http://10.0.2.2:8080") },
-                            label = { Text("Emulator") },
-                        )
-                    }
-                }
-                Text(
-                    text = "Backend: ${state.backendUrl}\nStatus: ${
-                        when (val c = state.backendState) {
-                            BackendConnectionState.Unchecked -> "Not checked"
-                            BackendConnectionState.Checking -> "Checking..."
-                            is BackendConnectionState.Connected -> "Online (${c.status})"
-                            is BackendConnectionState.Offline -> "Offline (${c.reason})"
-                        }
-                    }",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
                 Text(
                     text = "Privacy: All pose frames stay strictly on-device; raw camera video is never uploaded.",
                     style = MaterialTheme.typography.labelSmall,
                     color = ArenaColors.Success,
                 )
-                ChamferedSteelButton(
-                    text = "PING /HEALTH",
-                    leadingIcon = Icons.Rounded.Sensors,
-                    onClick = onCheckBackend,
-                )
             }
+        },
+        dismissButton = if (state.isOnboarded) {
+            {
+                TextButton(onClick = onLogout) {
+                    Text("SIGN OUT", color = ArenaColors.Warning)
+                }
+            }
+        } else {
+            null
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {

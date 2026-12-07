@@ -51,7 +51,9 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             PushupsSlayerTheme {
-                val viewModel: MainViewModel = viewModel()
+                val viewModel: MainViewModel = viewModel(
+                    factory = MainViewModel.factory(applicationContext),
+                )
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
                 IronArenaApp(
@@ -60,9 +62,8 @@ class MainActivity : ComponentActivity() {
                     onUsernameChange = viewModel::updateUsernameInput,
                     onPasswordChange = viewModel::updatePasswordInput,
                     onToggleSignUp = viewModel::toggleAuthMode,
-                    onBackendUrlChange = viewModel::updateBackendUrl,
-                    onCheckBackend = viewModel::checkBackendHealth,
                     onEnterArena = viewModel::enterArena,
+                    onLogout = viewModel::logout,
                     onSelectDestination = viewModel::selectDestination,
                     onSelectLeaderboardTab = viewModel::selectLeaderboardTab,
                     onSelectExercise = viewModel::selectExercise,
@@ -90,6 +91,9 @@ class MainActivity : ComponentActivity() {
                     onUpdateDisplayName = viewModel::updateDisplayName,
                     onDismissBanner = viewModel::clearStatusBanner,
                     onOpenCameraProof = viewModel::openCameraProof,
+                    onStartFindChallenger = viewModel::startFindChallenger,
+                    onCancelFindChallenger = viewModel::cancelFindChallenger,
+                    onSyncLiveMatchReps = viewModel::syncLiveMatchReps,
                     onCloseCameraProof = viewModel::closeCameraProof,
                     onFinishBattle = viewModel::completeBattleSession,
                     onFinishStory = viewModel::completeStorySession,
@@ -118,9 +122,8 @@ fun IronArenaApp(
     onUsernameChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
     onToggleSignUp: (Boolean) -> Unit,
-    onBackendUrlChange: (String) -> Unit,
-    onCheckBackend: () -> Unit,
     onEnterArena: () -> Unit,
+    onLogout: () -> Unit,
     onSelectDestination: (MainDestination) -> Unit,
     onSelectLeaderboardTab: (LeaderboardTab) -> Unit,
     onSelectExercise: (String) -> Unit,
@@ -148,6 +151,9 @@ fun IronArenaApp(
     onUpdateDisplayName: (String) -> Unit,
     onDismissBanner: () -> Unit,
     onOpenCameraProof: () -> Unit,
+    onStartFindChallenger: () -> Unit,
+    onCancelFindChallenger: () -> Unit,
+    onSyncLiveMatchReps: (Int, Boolean) -> Unit,
     onCloseCameraProof: () -> Unit,
     onFinishBattle: (Int) -> Unit,
     onFinishStory: (String, Int, Int, Int, Int) -> Unit,
@@ -180,8 +186,7 @@ fun IronArenaApp(
             onReducedMotionChanged = onReducedMotionChanged,
             onHapticsChanged = onHapticsChanged,
             onVoiceCoachChanged = onVoiceCoachChanged,
-            onBackendUrlChange = onBackendUrlChange,
-            onCheckBackend = onCheckBackend,
+            onLogout = onLogout,
         )
     }
 
@@ -214,6 +219,7 @@ fun IronArenaApp(
             onCameraFps = onCameraFps,
             onPoseError = onPoseError,
             onToggleVoiceCoach = onToggleVoiceCoach,
+            onSyncLiveMatchReps = onSyncLiveMatchReps,
         )
         return
     }
@@ -249,8 +255,6 @@ fun IronArenaApp(
             onUsernameChange = onUsernameChange,
             onPasswordChange = onPasswordChange,
             onToggleSignUp = onToggleSignUp,
-            onBackendUrlChange = onBackendUrlChange,
-            onCheckBackend = onCheckBackend,
             onEnterArena = onEnterArena,
             onOpenForgotPassword = { onSetForgotPasswordOpen(true) },
             onDismissForgotPassword = { onSetForgotPasswordOpen(false) },
@@ -363,6 +367,8 @@ fun IronArenaApp(
                 onSelectMatchMode = onSelectMatchMode,
                 onSelectFriend = onChallengeFriend,
                 onOpenCameraProof = onOpenCameraProof,
+                onStartFindChallenger = onStartFindChallenger,
+                onCancelFindChallenger = onCancelFindChallenger,
             )
 
             MainDestination.LEADERBOARD -> LeaderboardScreen(

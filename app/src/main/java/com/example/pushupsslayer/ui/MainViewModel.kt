@@ -1,10 +1,17 @@
 package com.example.pushupsslayer.ui
 
+import android.content.Context
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.pushupsslayer.data.ApiResult
 import com.example.pushupsslayer.data.BackendHealthClient
+import com.example.pushupsslayer.data.InMemorySessionStore
 import com.example.pushupsslayer.data.PushupSlayerApiClient
+import com.example.pushupsslayer.data.SavedPreferences
+import com.example.pushupsslayer.data.SessionStore
+import com.example.pushupsslayer.data.SharedPreferencesSessionStore
 import com.example.pushupsslayer.data.UserProfileDto
 import com.example.pushupsslayer.domain.config.BrandConfig
 import com.example.pushupsslayer.domain.model.AchievementPreview
@@ -18,6 +25,7 @@ import com.example.pushupsslayer.domain.model.FriendshipStatus
 import com.example.pushupsslayer.domain.model.GroupCommunityPreview
 import com.example.pushupsslayer.domain.model.LeaderboardPreviewRow
 import com.example.pushupsslayer.domain.model.LeaderboardTab
+import com.example.pushupsslayer.domain.model.LiveDuelSession
 import com.example.pushupsslayer.domain.model.MainDestination
 import com.example.pushupsslayer.domain.model.MatchMode
 import com.example.pushupsslayer.domain.model.MatchResultSummary
@@ -30,6 +38,8 @@ import com.example.pushupsslayer.domain.pose.PoseEvaluation
 import com.example.pushupsslayer.domain.pose.PoseFrame
 import com.example.pushupsslayer.domain.pose.PushUpStateMachine
 import com.example.pushupsslayer.pose.PoseEngineResult
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,6 +64,11 @@ data class ArenaUiState(
     val selectedDurationSec: Int = 60,
     val selectedMatchMode: MatchMode = MatchMode.SOLO_PACE,
     val challengedFriendName: String? = null,
+    val isSearchingChallenger: Boolean = false,
+    val challengerWaitSec: Int = 0,
+    val challengerQueueCount: Int = 1,
+    val challengerSearchError: String? = null,
+    val activeLiveMatch: LiveDuelSession? = null,
     val isCameraProofOpen: Boolean = false,
     val activeGroupId: String? = null,
     val activeChatTitle: String = "",
@@ -122,10 +137,87 @@ class MainViewModel(
     private val healthClient: BackendHealthClient = BackendHealthClient(),
     private val apiClient: PushupSlayerApiClient = PushupSlayerApiClient(),
     private val stateMachine: PushUpStateMachine = PushUpStateMachine(),
+    private val sessionStore: SessionStore = InMemorySessionStore(),
+    autoRestoreOnInit: Boolean = true,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ArenaUiState())
     val uiState: StateFlow<ArenaUiState> = _uiState.asStateFlow()
+    private var matchmakingJob: Job? = null
+
+    init {
+        val savedPrefs = sessionStore.loadPreferences()
+        val savedSession = sessionStore.loadSession()
+        if (savedPrefs != null || savedSession != null) {
+            _uiState.update { state ->
+                var next = state
+                if (savedPrefs != null) {
+                    next = next.copy(
+                        reducedMotion = savedPrefs.reducedMotion,
+                        hapticsEnabled = savedPrefs.hapticsEnabled,
+                        voiceCoachEnabled = savedPrefs.voiceCoachEnabled,
+                    )
+                }
+                if (savedSession != null) {
+                    next = next.copy(
+                        isOnboarded = true,
+                        authToken = savedSession.token,
+                        usernameInput = savedSession.username,
+                        playerPreview = next.playerPreview.copy(
+                            username = savedSession.username,
+                            displayName = savedSession.displayName,
+                        ),
+                    )
+                }
+                next
+            }
+            if (autoRestoreOnInit && savedSession != null) {
+                restoreSavedSession(savedSession.token)
+            }
+        }
+    }
+
+    private fun restoreSavedSession(token: String) {
+        val url = _uiState.value.backendUrl
+        viewModelScope.launch {
+            when (val res = apiClient.fetchMe(url, token)) {
+                is ApiResult.Success -> {
+                    sessionStore.saveSession(
+                        token = token,
+                        username = res.data.username,
+                        displayName = res.data.displayName,
+                    )
+                    _uiState.update { state ->
+                        val hydrated = applyServerUser(state, res.data)
+                        hydrated.copy(
+                            isOnboarded = true,
+                            authToken = token,
+                            authErrorMessage = null,
+                            backendState = BackendConnectionState.Connected("ok", state.backendUrl),
+                        )
+                    }
+                    syncSocialAndLeaderboard()
+                }
+                is ApiResult.HttpError -> {
+                    if (res.code == 401 || res.code == 403) {
+                        sessionStore.clearSession()
+                        _uiState.update { state ->
+                            state.copy(
+                                isOnboarded = false,
+                                authToken = null,
+                                passwordInput = "",
+                                authErrorMessage = "Session expired. Please log in again.",
+                            )
+                        }
+                    }
+                }
+                is ApiResult.NetworkError -> {
+                    // Keep the user signed in locally while backend wakes up / offline
+                    syncSocialAndLeaderboard()
+                }
+            }
+        }
+    }
 
     fun dismissSplash() {
         _uiState.update { it.copy(showSplash = false) }
@@ -179,6 +271,11 @@ class MainViewModel(
             }
             when (result) {
                 is ApiResult.Success -> {
+                    sessionStore.saveSession(
+                        token = result.data.token,
+                        username = result.data.user.username,
+                        displayName = result.data.user.displayName,
+                    )
                     _uiState.update { state ->
                         val hydrated = applyServerUser(state, result.data.user)
                         hydrated.copy(
@@ -207,7 +304,7 @@ class MainViewModel(
                             isAuthenticating = false,
                             authToken = null,
                             backendState = BackendConnectionState.Offline(result.reason, state.backendUrl),
-                            authErrorMessage = "Cannot reach backend at ${state.backendUrl} (${result.reason}). Check connection or Server Settings.",
+                            authErrorMessage = "Unable to reach PushUp Slayer servers. Please check your internet connection and try again.",
                         )
                     }
                 }
@@ -660,6 +757,150 @@ class MainViewModel(
         }
     }
 
+    fun startFindChallenger() {
+        val current = _uiState.value
+        val token = current.authToken
+        if (token.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(statusBannerMessage = "Please sign in to find a live challenger.")
+            }
+            return
+        }
+        matchmakingJob?.cancel()
+        val durationSec = current.selectedDurationSec
+        val backendUrl = current.backendUrl
+        _uiState.update {
+            it.copy(
+                isSearchingChallenger = true,
+                challengerWaitSec = 0,
+                challengerQueueCount = 1,
+                challengerSearchError = null,
+                activeLiveMatch = null,
+            )
+        }
+        matchmakingJob = viewModelScope.launch {
+            when (val joinRes = apiClient.joinMatchmaking(backendUrl, token, durationSec)) {
+                is ApiResult.Success -> {
+                    val matched = joinRes.data.match
+                    if (joinRes.data.status == "matched" && matched != null) {
+                        launchMatchedDuel(matched.toModel())
+                        return@launch
+                    }
+                    _uiState.update {
+                        it.copy(
+                            challengerQueueCount = joinRes.data.waitingCount.coerceAtLeast(1),
+                            challengerSearchError = null,
+                        )
+                    }
+                }
+                is ApiResult.HttpError -> {
+                    _uiState.update { it.copy(challengerSearchError = joinRes.message) }
+                }
+                is ApiResult.NetworkError -> {
+                    _uiState.update { it.copy(challengerSearchError = "Reconnecting to matchmaking...") }
+                }
+            }
+
+            while (_uiState.value.isSearchingChallenger) {
+                delay(1000L)
+                if (!_uiState.value.isSearchingChallenger) break
+                val nextWait = _uiState.value.challengerWaitSec + 1
+                _uiState.update { it.copy(challengerWaitSec = nextWait) }
+
+                if (nextWait % 2 == 0) {
+                    when (val pollRes = apiClient.pollMatchmakingStatus(backendUrl, token)) {
+                        is ApiResult.Success -> {
+                            val matched = pollRes.data.match
+                            if (pollRes.data.status == "matched" && matched != null) {
+                                launchMatchedDuel(matched.toModel())
+                                break
+                            } else if (pollRes.data.status == "idle") {
+                                apiClient.joinMatchmaking(backendUrl, token, durationSec)
+                            } else {
+                                _uiState.update {
+                                    it.copy(
+                                        challengerQueueCount = pollRes.data.waitingCount.coerceAtLeast(1),
+                                        challengerSearchError = null,
+                                    )
+                                }
+                            }
+                        }
+                        is ApiResult.HttpError -> {
+                            _uiState.update { it.copy(challengerSearchError = pollRes.message) }
+                        }
+                        is ApiResult.NetworkError -> {
+                            _uiState.update { it.copy(challengerSearchError = "Waiting for server connection...") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchMatchedDuel(match: LiveDuelSession) {
+        stateMachine.reset()
+        _uiState.update {
+            it.copy(
+                isSearchingChallenger = false,
+                challengerWaitSec = 0,
+                challengerSearchError = null,
+                activeLiveMatch = match,
+                activeStoryQuest = null,
+                selectedDurationSec = match.durationSec,
+                isCameraProofOpen = true,
+                lastMatchResult = null,
+                poseEvaluation = null,
+                latestPoseFrame = null,
+                poseEngineError = null,
+            )
+        }
+    }
+
+    fun cancelFindChallenger() {
+        matchmakingJob?.cancel()
+        matchmakingJob = null
+        val current = _uiState.value
+        _uiState.update {
+            it.copy(
+                isSearchingChallenger = false,
+                challengerWaitSec = 0,
+                challengerSearchError = null,
+            )
+        }
+        val token = current.authToken ?: return
+        viewModelScope.launch {
+            apiClient.cancelMatchmaking(current.backendUrl, token)
+        }
+    }
+
+    fun syncLiveMatchReps(reps: Int, finished: Boolean = false) {
+        val current = _uiState.value
+        val liveMatch = current.activeLiveMatch ?: return
+        val token = current.authToken ?: return
+        viewModelScope.launch {
+            when (
+                val res = apiClient.updateLiveMatchProgress(
+                    baseUrl = current.backendUrl,
+                    token = token,
+                    matchId = liveMatch.matchId,
+                    reps = reps,
+                    finished = finished,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    _uiState.update { state ->
+                        if (state.activeLiveMatch?.matchId == res.data.matchId) {
+                            state.copy(activeLiveMatch = res.data)
+                        } else {
+                            state
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
     fun openDirectChat(friendUsername: String) {
         val current = _uiState.value
         val channelId = directMessageChannelId(current.playerPreview.username, friendUsername)
@@ -887,6 +1128,11 @@ class MainViewModel(
         viewModelScope.launch {
             when (val res = apiClient.updateDisplayName(current.backendUrl, token, trimmed)) {
                 is ApiResult.Success -> {
+                    sessionStore.saveSession(
+                        token = token,
+                        username = res.data.username,
+                        displayName = res.data.displayName,
+                    )
                     _uiState.update { state -> applyServerUser(state, res.data) }
                     refreshLeaderboard(_uiState.value.selectedLeaderboardTab)
                 }
@@ -901,6 +1147,7 @@ class MainViewModel(
             it.copy(
                 showSplash = false,
                 activeStoryQuest = null,
+                activeLiveMatch = null,
                 isCameraProofOpen = true,
                 lastMatchResult = null,
                 poseEvaluation = null,
@@ -911,10 +1158,20 @@ class MainViewModel(
     }
 
     fun closeCameraProof() {
+        val current = _uiState.value
+        val liveMatch = current.activeLiveMatch
+        val token = current.authToken
+        if (liveMatch != null && !token.isNullOrBlank()) {
+            val reps = current.poseEvaluation?.repCount ?: 0
+            viewModelScope.launch {
+                apiClient.updateLiveMatchProgress(current.backendUrl, token, liveMatch.matchId, reps, true)
+            }
+        }
         _uiState.update {
             it.copy(
                 isCameraProofOpen = false,
                 activeStoryQuest = null,
+                activeLiveMatch = null,
                 cameraFps = 0f,
                 inferenceLatencyMs = 0L,
             )
@@ -1051,11 +1308,13 @@ class MainViewModel(
         val eval = current.poseEvaluation
         val validReps = eval?.repCount ?: 0
         val invalidReps = eval?.rejectedAttempts ?: 0
-        val paceTarget = (durationSec / 4).coerceAtLeast(10)
-        val opponentLabel = if (current.selectedMatchMode == MatchMode.FRIEND_CHALLENGE && current.challengedFriendName != null) {
-            "${current.challengedFriendName} (Pace)"
-        } else {
-            "Pace Bot"
+        val liveMatch = current.activeLiveMatch
+        val paceTarget = liveMatch?.opponentReps ?: (durationSec / 4).coerceAtLeast(10)
+        val opponentLabel = when {
+            liveMatch != null -> liveMatch.opponent.displayName
+            current.selectedMatchMode == MatchMode.FRIEND_CHALLENGE && current.challengedFriendName != null ->
+                "${current.challengedFriendName} (Pace)"
+            else -> "Pace Bot"
         }
         val baseSummary = MatchResultSummary(
             exerciseName = "Push-Ups",
@@ -1064,7 +1323,7 @@ class MainViewModel(
             invalidAttempts = invalidReps,
             targetPaceReps = paceTarget,
             opponentLabel = opponentLabel,
-            isPracticeMode = current.authToken == null,
+            isPracticeMode = liveMatch == null && current.authToken == null,
         )
 
         val earnedXp = if (validReps > 0) baseSummary.previewXpEarned else 0
@@ -1108,6 +1367,7 @@ class MainViewModel(
             it.copy(
                 isCameraProofOpen = false,
                 activeStoryQuest = null,
+                activeLiveMatch = null,
                 cameraFps = 0f,
                 inferenceLatencyMs = 0L,
                 lastMatchResult = summary,
@@ -1121,6 +1381,17 @@ class MainViewModel(
         }
 
         val token = current.authToken ?: return
+        if (liveMatch != null) {
+            viewModelScope.launch {
+                apiClient.updateLiveMatchProgress(
+                    baseUrl = current.backendUrl,
+                    token = token,
+                    matchId = liveMatch.matchId,
+                    reps = validReps,
+                    finished = true,
+                )
+            }
+        }
         viewModelScope.launch {
             when (
                 val res = apiClient.completeMatch(
@@ -1184,19 +1455,56 @@ class MainViewModel(
     }
 
     fun setReducedMotion(enabled: Boolean) {
-        _uiState.update { it.copy(reducedMotion = enabled) }
+        _uiState.update { state ->
+            state.copy(reducedMotion = enabled).also(::persistPreferences)
+        }
     }
 
     fun setHapticsEnabled(enabled: Boolean) {
-        _uiState.update { it.copy(hapticsEnabled = enabled) }
+        _uiState.update { state ->
+            state.copy(hapticsEnabled = enabled).also(::persistPreferences)
+        }
     }
 
     fun setVoiceCoachEnabled(enabled: Boolean) {
-        _uiState.update { it.copy(voiceCoachEnabled = enabled) }
+        _uiState.update { state ->
+            state.copy(voiceCoachEnabled = enabled).also(::persistPreferences)
+        }
     }
 
     fun toggleVoiceCoach() {
-        _uiState.update { it.copy(voiceCoachEnabled = !it.voiceCoachEnabled) }
+        _uiState.update { state ->
+            state.copy(voiceCoachEnabled = !state.voiceCoachEnabled).also(::persistPreferences)
+        }
+    }
+
+    private fun persistPreferences(state: ArenaUiState) {
+        sessionStore.savePreferences(
+            SavedPreferences(
+                reducedMotion = state.reducedMotion,
+                hapticsEnabled = state.hapticsEnabled,
+                voiceCoachEnabled = state.voiceCoachEnabled,
+            ),
+        )
+    }
+
+    fun logout() {
+        matchmakingJob?.cancel()
+        matchmakingJob = null
+        sessionStore.clearSession()
+        stateMachine.reset()
+        _uiState.update { state ->
+            ArenaUiState(
+                brand = state.brand,
+                showSplash = false,
+                isOnboarded = false,
+                backendUrl = state.backendUrl,
+                usernameInput = state.playerPreview.username,
+                reducedMotion = state.reducedMotion,
+                hapticsEnabled = state.hapticsEnabled,
+                voiceCoachEnabled = state.voiceCoachEnabled,
+            )
+        }
     }
 
     fun onPoseEngineResult(result: PoseEngineResult) {
@@ -1204,7 +1512,7 @@ class MainViewModel(
         if (frame == null) {
             val missingEval = stateMachine.processFrame(
                 PoseFrame(
-                    timestampMs = System.currentTimeMillis(),
+                    timestampMs = SystemClock.uptimeMillis(),
                     landmarks = emptyMap(),
                 ),
             )
@@ -1234,5 +1542,17 @@ class MainViewModel(
 
     fun onPoseEngineError(message: String) {
         _uiState.update { it.copy(poseEngineError = message) }
+    }
+
+    companion object {
+        fun factory(context: Context): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return MainViewModel(
+                        sessionStore = SharedPreferencesSessionStore(context.applicationContext),
+                    ) as T
+                }
+            }
     }
 }

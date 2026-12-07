@@ -146,4 +146,58 @@ class PushUpCoachFeedbackEngineTest {
         assertTrue(event is CoachFeedbackEvent.RepCounted)
         assertEquals(3, (event as CoachFeedbackEvent.RepCounted).repCount)
     }
+
+    @Test
+    fun midSetRestingTriggersWeaknessCurseAndResetsWhenUserResumes() {
+        val engine = PushUpCoachFeedbackEngine(
+            midSetRestThresholdMs = 7_000L,
+            midSetRestRepeatCooldownMs = 10_000L,
+            minGapAfterDialogueMs = 500L,
+        )
+        assertNull(engine.evaluate(eval(repCount = 0), nowMs = 1_000L))
+        val rep1 = engine.evaluate(eval(repCount = 1), nowMs = 2_000L)
+        assertTrue(rep1 is CoachFeedbackEvent.RepCounted)
+
+        // Still before 7s threshold -> silent
+        assertNull(engine.evaluate(eval(repCount = 1), nowMs = 8_500L))
+
+        // Past 7s idle without movement -> curses user for resting mid-set
+        val restRoast1 = engine.evaluate(eval(repCount = 1), nowMs = 9_200L)
+        assertTrue(restRoast1 is CoachFeedbackEvent.PostureRoast)
+        val r1 = restRoast1 as CoachFeedbackEvent.PostureRoast
+        assertEquals(FormCue.STOP_RESTING, r1.cue)
+        assertEquals("WEAKNESS DETECTED — KEEP MOVING", r1.warningTitle)
+        assertEquals("roast_rest_1", r1.clipName)
+
+        engine.onDialogueFinished(nowMs = 12_000L)
+
+        // Resuming push-up descent resets the rest timer
+        assertNull(
+            engine.evaluate(
+                eval(repCount = 1, activeCue = FormCue.DESCEND_CONTROLLED).copy(phase = PushUpPhase.DESCENDING),
+                nowMs = 13_000L,
+            ),
+        )
+        assertNull(
+            engine.evaluate(
+                eval(repCount = 1, activeCue = FormCue.READY_POSITION).copy(phase = PushUpPhase.READY),
+                nowMs = 14_000L,
+            ),
+        )
+        // 6.5s in READY is still below 7s rest threshold
+        assertNull(
+            engine.evaluate(
+                eval(repCount = 1, activeCue = FormCue.READY_POSITION).copy(phase = PushUpPhase.READY),
+                nowMs = 20_500L,
+            ),
+        )
+
+        // Stalling >= 7s in READY + repeat cooldown fires roast_rest_2
+        val restRoast2 = engine.evaluate(
+            eval(repCount = 1, activeCue = FormCue.READY_POSITION).copy(phase = PushUpPhase.READY),
+            nowMs = 21_200L,
+        )
+        assertTrue(restRoast2 is CoachFeedbackEvent.PostureRoast)
+        assertEquals("roast_rest_2", (restRoast2 as CoachFeedbackEvent.PostureRoast).clipName)
+    }
 }

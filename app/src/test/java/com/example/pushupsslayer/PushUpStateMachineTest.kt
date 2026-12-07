@@ -406,4 +406,129 @@ class PushUpStateMachineTest {
         assertEquals(0, eval.repCount)
         assertEquals(FormCue.MOVE_INTO_FRAME, eval.activeCue)
     }
+
+    @Test
+    fun `front-facing shallow attempt is rejected and triggers LOWER_CHEST even with high raw elbow angle`() {
+        val sm = PushUpStateMachine(PushUpThresholds(emaSmoothingAlpha = 1f))
+
+        fun frontFrame(t: Long, shoulderY: Float): PoseFrame {
+            return PoseFrame(
+                timestampMs = t,
+                landmarks = mapOf(
+                    LandmarkType.LEFT_SHOULDER to PoseLandmark(0.38f, shoulderY, visibility = 0.9f, presence = 0.9f),
+                    LandmarkType.RIGHT_SHOULDER to PoseLandmark(0.62f, shoulderY, visibility = 0.9f, presence = 0.9f),
+                    LandmarkType.LEFT_ELBOW to PoseLandmark(0.36f, (shoulderY + 0.65f) / 2f, visibility = 0.85f, presence = 0.85f),
+                    LandmarkType.RIGHT_ELBOW to PoseLandmark(0.64f, (shoulderY + 0.65f) / 2f, visibility = 0.85f, presence = 0.85f),
+                    LandmarkType.LEFT_WRIST to PoseLandmark(0.35f, 0.65f, visibility = 0.8f, presence = 0.8f),
+                    LandmarkType.RIGHT_WRIST to PoseLandmark(0.65f, 0.65f, visibility = 0.8f, presence = 0.8f),
+                ),
+                imageWidth = 480,
+                imageHeight = 640,
+            )
+        }
+
+        // Top plank: armDropRatio = (0.65 - 0.35) / 0.18 = 1.667
+        sm.processFrame(frontFrame(1000L, shoulderY = 0.35f))
+        // Shallow dip (~22% drop, shoulderY = 0.415 -> chestDropFraction = 0.217): clearly shallow, NOT deep
+        val shallowEval = sm.processFrame(frontFrame(1200L, shoulderY = 0.415f))
+        assertEquals(PushUpPhase.DESCENDING, shallowEval.phase)
+
+        // Return to top without hitting bottom
+        val returnEval = sm.processFrame(frontFrame(1450L, shoulderY = 0.35f))
+        assertEquals(0, returnEval.repCount)
+        assertEquals(1, returnEval.rejectedAttempts)
+        assertEquals(FormCue.LOWER_CHEST, returnEval.activeCue)
+    }
+
+    @Test
+    fun `front-facing incomplete lockout triggers EXTEND_ARMS`() {
+        val sm = PushUpStateMachine(PushUpThresholds(emaSmoothingAlpha = 1f))
+
+        fun frontFrame(t: Long, shoulderY: Float, elbowXOut: Float): PoseFrame {
+            return PoseFrame(
+                timestampMs = t,
+                landmarks = mapOf(
+                    LandmarkType.LEFT_SHOULDER to PoseLandmark(0.38f, shoulderY, visibility = 0.9f, presence = 0.9f),
+                    LandmarkType.RIGHT_SHOULDER to PoseLandmark(0.62f, shoulderY, visibility = 0.9f, presence = 0.9f),
+                    LandmarkType.LEFT_ELBOW to PoseLandmark(0.35f - elbowXOut, (shoulderY + 0.65f) / 2f, visibility = 0.85f, presence = 0.85f),
+                    LandmarkType.RIGHT_ELBOW to PoseLandmark(0.65f + elbowXOut, (shoulderY + 0.65f) / 2f, visibility = 0.85f, presence = 0.85f),
+                    LandmarkType.LEFT_WRIST to PoseLandmark(0.34f, 0.65f, visibility = 0.8f, presence = 0.8f),
+                    LandmarkType.RIGHT_WRIST to PoseLandmark(0.66f, 0.65f, visibility = 0.8f, presence = 0.8f),
+                ),
+                imageWidth = 480,
+                imageHeight = 640,
+            )
+        }
+
+        sm.processFrame(frontFrame(1000L, shoulderY = 0.35f, elbowXOut = 0.01f))
+        sm.processFrame(frontFrame(1200L, shoulderY = 0.54f, elbowXOut = 0.09f)) // BOTTOM
+        sm.processFrame(frontFrame(1400L, shoulderY = 0.42f, elbowXOut = 0.05f)) // ASCENDING (~77% up, not locked out)
+        val dropAgainEval = sm.processFrame(frontFrame(1600L, shoulderY = 0.54f, elbowXOut = 0.09f))
+
+        assertEquals(0, dropAgainEval.repCount)
+        assertEquals(1, dropAgainEval.rejectedAttempts)
+        assertEquals(FormCue.EXTEND_ARMS, dropAgainEval.activeCue)
+    }
+
+    @Test
+    fun `front-facing 3D world landmarks detect hip sag while straight front plank does not false blame`() {
+        val sm = PushUpStateMachine(PushUpThresholds(emaSmoothingAlpha = 1f))
+
+        fun front3DFrame(t: Long, hipSagY: Float): PoseFrame {
+            val screen = mapOf(
+                LandmarkType.LEFT_SHOULDER to PoseLandmark(0.38f, 0.35f, visibility = 0.9f, presence = 0.9f),
+                LandmarkType.RIGHT_SHOULDER to PoseLandmark(0.62f, 0.35f, visibility = 0.9f, presence = 0.9f),
+                LandmarkType.LEFT_ELBOW to PoseLandmark(0.36f, 0.50f, visibility = 0.9f, presence = 0.9f),
+                LandmarkType.RIGHT_ELBOW to PoseLandmark(0.64f, 0.50f, visibility = 0.9f, presence = 0.9f),
+                LandmarkType.LEFT_WRIST to PoseLandmark(0.35f, 0.65f, visibility = 0.9f, presence = 0.9f),
+                LandmarkType.RIGHT_WRIST to PoseLandmark(0.65f, 0.65f, visibility = 0.9f, presence = 0.9f),
+                LandmarkType.LEFT_HIP to PoseLandmark(0.42f, 0.48f, visibility = 0.85f, presence = 0.85f),
+                LandmarkType.RIGHT_HIP to PoseLandmark(0.58f, 0.48f, visibility = 0.85f, presence = 0.85f),
+                LandmarkType.LEFT_ANKLE to PoseLandmark(0.44f, 0.55f, visibility = 0.80f, presence = 0.80f),
+                LandmarkType.RIGHT_ANKLE to PoseLandmark(0.56f, 0.55f, visibility = 0.80f, presence = 0.80f),
+            )
+            // 3D plank extending along +Z away from camera
+            val world = mapOf(
+                LandmarkType.LEFT_SHOULDER to PoseLandmark(-0.18f, 0.0f, 0.0f),
+                LandmarkType.RIGHT_SHOULDER to PoseLandmark(0.18f, 0.0f, 0.0f),
+                LandmarkType.LEFT_ELBOW to PoseLandmark(-0.19f, 0.22f, 0.02f),
+                LandmarkType.RIGHT_ELBOW to PoseLandmark(0.19f, 0.22f, 0.02f),
+                LandmarkType.LEFT_WRIST to PoseLandmark(-0.19f, 0.44f, 0.04f),
+                LandmarkType.RIGHT_WRIST to PoseLandmark(0.19f, 0.44f, 0.04f),
+                LandmarkType.LEFT_HIP to PoseLandmark(-0.14f, 0.14f + hipSagY, 0.60f),
+                LandmarkType.RIGHT_HIP to PoseLandmark(0.14f, 0.14f + hipSagY, 0.60f),
+                LandmarkType.LEFT_ANKLE to PoseLandmark(-0.10f, 0.28f, 1.20f),
+                LandmarkType.RIGHT_ANKLE to PoseLandmark(0.10f, 0.28f, 1.20f),
+            )
+            return PoseFrame(
+                timestampMs = t,
+                landmarks = screen,
+                worldLandmarks = world,
+                imageWidth = 480,
+                imageHeight = 640,
+            )
+        }
+
+        val goodEval = sm.processFrame(front3DFrame(1000L, hipSagY = 0f))
+        assertEquals(FormCue.READY_POSITION, goodEval.activeCue)
+
+        val sagEval = sm.processFrame(front3DFrame(1200L, hipSagY = 0.42f))
+        assertEquals(FormCue.ALIGN_HIPS, sagEval.activeCue)
+    }
+
+    @Test
+    fun `7 fps brisk pushup with default smoothing counts accurately without missing bottom`() {
+        val sm = PushUpStateMachine(PushUpThresholds())
+        val sequence = listOf(168f, 134f, 94f, 132f, 166f)
+        var t = 1000L
+        var eval = sm.processFrame(buildSidePushUpFrame(t, 168f))
+        for (angle in sequence) {
+            t += 143L // ~7 FPS
+            eval = sm.processFrame(buildSidePushUpFrame(t, angle))
+        }
+
+        assertEquals(1, eval.repCount)
+        assertEquals(0, eval.rejectedAttempts)
+        assertEquals(FormCue.GOOD_REP, eval.activeCue)
+    }
 }

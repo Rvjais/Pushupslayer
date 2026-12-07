@@ -190,6 +190,52 @@ class BackendIntegrationTests(unittest.TestCase):
         self.assertEqual(result["dbPulse"]["remainingRows"], 0)
         self.assertEqual(result["runs"], 1)
 
+    def test_matchmaking_wait_cancel_and_two_player_match(self) -> None:
+        _, r1 = self._req("POST", "/auth/register", {"username": "QueueAlpha", "password": "password"})
+        _, r2 = self._req("POST", "/auth/register", {"username": "QueueBeta", "password": "password"})
+        tok1 = r1["token"]
+        tok2 = r2["token"]
+
+        # Player 1 joins queue and waits
+        s_j1, res_j1 = self._req("POST", "/matchmaking/join", {"durationSec": 60}, token=tok1)
+        self.assertEqual(s_j1, 200)
+        self.assertEqual(res_j1["status"], "searching")
+
+        # Polling status keeps Player 1 waiting
+        s_st1, res_st1 = self._req("GET", "/matchmaking/status", token=tok1)
+        self.assertEqual(s_st1, 200)
+        self.assertEqual(res_st1["status"], "searching")
+
+        # Player 1 can cancel anytime at will
+        s_can, res_can = self._req("POST", "/matchmaking/cancel", {}, token=tok1)
+        self.assertEqual(s_can, 200)
+        self.assertEqual(res_can["status"], "cancelled")
+        _, res_idle = self._req("GET", "/matchmaking/status", token=tok1)
+        self.assertEqual(res_idle["status"], "idle")
+
+        # Player 1 joins again, then Player 2 joins -> both match!
+        self._req("POST", "/matchmaking/join", {"durationSec": 60}, token=tok1)
+        s_j2, res_j2 = self._req("POST", "/matchmaking/join", {"durationSec": 60}, token=tok2)
+        self.assertEqual(s_j2, 200)
+        self.assertEqual(res_j2["status"], "matched")
+        match_id = res_j2["match"]["matchId"]
+        self.assertEqual(res_j2["match"]["opponent"]["username"], "QueueAlpha")
+
+        # Player 1 polls and discovers the match too
+        s_poll1, res_poll1 = self._req("GET", "/matchmaking/status", token=tok1)
+        self.assertEqual(s_poll1, 200)
+        self.assertEqual(res_poll1["status"], "matched")
+        self.assertEqual(res_poll1["match"]["matchId"], match_id)
+        self.assertEqual(res_poll1["match"]["opponent"]["username"], "QueueBeta")
+
+        # Live rep sync between players
+        s_p1, _ = self._req("POST", f"/matches/live/{match_id}/progress", {"reps": 14, "finished": False}, token=tok1)
+        self.assertEqual(s_p1, 200)
+        s_p2, res_p2 = self._req("POST", f"/matches/live/{match_id}/progress", {"reps": 18, "finished": True}, token=tok2)
+        self.assertEqual(s_p2, 200)
+        self.assertEqual(res_p2["match"]["myReps"], 18)
+        self.assertEqual(res_p2["match"]["opponentReps"], 14)
+
 
 if __name__ == "__main__":
     unittest.main()

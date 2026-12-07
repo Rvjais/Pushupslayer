@@ -131,6 +131,7 @@ fun CameraPoseProofScreen(
     onCameraFps: (Float) -> Unit,
     onPoseError: (String) -> Unit,
     onToggleVoiceCoach: () -> Unit = {},
+    onSyncLiveMatchReps: (Int, Boolean) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -189,6 +190,7 @@ fun CameraPoseProofScreen(
         onCameraFps = onCameraFps,
         onPoseError = onPoseError,
         onToggleVoiceCoach = onToggleVoiceCoach,
+        onSyncLiveMatchReps = onSyncLiveMatchReps,
     )
 }
 
@@ -299,12 +301,14 @@ private fun LiveBattleCameraView(
     onCameraFps: (Float) -> Unit,
     onPoseError: (String) -> Unit,
     onToggleVoiceCoach: () -> Unit,
+    onSyncLiveMatchReps: (Int, Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val haptics = LocalHapticFeedback.current
     val storyQuest = state.activeStoryQuest
-    val sessionKey = storyQuest?.id ?: state.selectedDurationSec
+    val liveMatch = state.activeLiveMatch
+    val sessionKey = storyQuest?.id ?: liveMatch?.matchId ?: state.selectedDurationSec
 
     val currentUseFront by rememberUpdatedState(state.useFrontCamera)
     val currentOnPoseResult by rememberUpdatedState(onPoseResult)
@@ -312,6 +316,7 @@ private fun LiveBattleCameraView(
     val currentOnPoseError by rememberUpdatedState(onPoseError)
     val currentOnFinish by rememberUpdatedState(onFinishSession)
     val currentOnFinishStory by rememberUpdatedState(onFinishStorySession)
+    val currentOnSyncLiveMatchReps by rememberUpdatedState(onSyncLiveMatchReps)
 
     var prepSecondsRemaining by remember(sessionKey) { mutableIntStateOf(5) }
     var isMatchLive by remember(sessionKey) { mutableStateOf(false) }
@@ -372,26 +377,26 @@ private fun LiveBattleCameraView(
     }
 
     val currentEval = state.poseEvaluation
-    val frameTimestampMs = state.latestPoseFrame?.timestampMs ?: SystemClock.uptimeMillis()
-    LaunchedEffect(isMatchLive, isRestingBetweenSets, storyFinishing, currentEval, frameTimestampMs) {
-        if (!isMatchLive || isRestingBetweenSets || storyFinishing) return@LaunchedEffect
-        val evalSnapshot = currentEval ?: return@LaunchedEffect
-        val event = feedbackEngine.evaluate(evalSnapshot, nowMs = frameTimestampMs)
+    val latestEvalState by rememberUpdatedState(currentEval)
+    val latestVoiceEnabled by rememberUpdatedState(state.voiceCoachEnabled)
+    val latestHapticsEnabled by rememberUpdatedState(state.hapticsEnabled)
+
+    val handleCoachEvent: (CoachFeedbackEvent?, Long) -> Unit = { event, evalNowMs ->
         when (event) {
             is CoachFeedbackEvent.RepCounted -> {
                 if (!voiceCoach.isDialoguePlaying) {
                     activeRoast = null
                 }
-                if (state.voiceCoachEnabled) {
+                if (latestVoiceEnabled) {
                     voiceCoach.speakRepCount(event.spokenText)
                 }
             }
             is CoachFeedbackEvent.PostureRoast -> {
                 activeRoast = event
-                if (state.hapticsEnabled) {
+                if (latestHapticsEnabled) {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 }
-                if (state.voiceCoachEnabled) {
+                if (latestVoiceEnabled) {
                     val started = voiceCoach.playDialogue(
                         clipName = event.clipName,
                         fallbackText = event.spokenText,
@@ -403,16 +408,23 @@ private fun LiveBattleCameraView(
                         },
                     )
                     if (!started) {
-                        feedbackEngine.onDialogueFinished(frameTimestampMs)
+                        feedbackEngine.onDialogueFinished(evalNowMs)
                     }
                 } else {
-                    feedbackEngine.onDialogueFinished(frameTimestampMs)
+                    feedbackEngine.onDialogueFinished(evalNowMs)
                 }
             }
             null -> Unit
         }
+    }
 
-        // Multi-set progression check for Story Mode trials
+    val frameTimestampMs = state.latestPoseFrame?.timestampMs ?: SystemClock.uptimeMillis()
+    LaunchedEffect(isMatchLive, isRestingBetweenSets, currentEval, frameTimestampMs) {
+        if (!isMatchLive || isRestingBetweenSets || storyFinishing) return@LaunchedEffect
+        val evalSnapshot = currentEval ?: return@LaunchedEffect
+        handleCoachEvent(feedbackEngine.evaluate(evalSnapshot, nowMs = frameTimestampMs), frameTimestampMs)
+
+        // Multi-set / final-set progression check for Story Mode trials
         if (storyQuest != null && evalSnapshot.repCount >= storyQuest.repsPerSet) {
             val nextTotalReps = completedSetsReps + evalSnapshot.repCount
             val nextTotalBad = completedSetsBadReps + evalSnapshot.rejectedAttempts
@@ -429,20 +441,45 @@ private fun LiveBattleCameraView(
                     voiceCoach.speakRepCount("Set $currentSetIndex complete! Rest $restSec seconds.")
                 }
             } else {
-                storyFinishing = true
                 timerRunning = false
-                if (state.voiceCoachEnabled) {
-                    voiceCoach.speakRepCount("Trial complete! Well fought!")
-                }
-                delay(550L)
-                currentOnFinishStory(
-                    storyQuest.id,
-                    nextTotalReps,
-                    nextTotalBad,
-                    storyQuest.sets,
-                    totalElapsedSec,
-                )
+                storyFinishing = true
             }
+        }
+    }
+
+    // Watchdog loop so mid-set resting roasts still fire even when user steps out of frame
+    LaunchedEffect(isMatchLive, isRestingBetweenSets, storyFinishing, timerRunning, sessionKey) {
+        if (!isMatchLive || isRestingBetweenSets || storyFinishing || !timerRunning) return@LaunchedEffect
+        while (isMatchLive && !isRestingBetweenSets && !storyFinishing && timerRunning) {
+            delay(500L)
+            val evalSnapshot = latestEvalState ?: continue
+            val nowMs = SystemClock.uptimeMillis()
+            handleCoachEvent(feedbackEngine.evaluate(evalSnapshot, nowMs = nowMs), nowMs)
+        }
+    }
+
+    // Dedicated completion effect keyed ONLY by storyFinishing so camera frames never cancel it
+    LaunchedEffect(storyFinishing, sessionKey) {
+        if (!storyFinishing || storyQuest == null) return@LaunchedEffect
+        if (state.voiceCoachEnabled) {
+            voiceCoach.speakRepCount("Congratulations! Trial complete!")
+        }
+        delay(550L)
+        currentOnFinishStory(
+            storyQuest.id,
+            completedSetsReps,
+            completedSetsBadReps,
+            storyQuest.sets,
+            totalElapsedSec,
+        )
+    }
+
+    // Sync live duel reps with matched opponent
+    LaunchedEffect(isMatchLive, liveMatch?.matchId) {
+        if (!isMatchLive || liveMatch == null) return@LaunchedEffect
+        while (timerRunning) {
+            currentOnSyncLiveMatchReps(state.poseEvaluation?.repCount ?: 0, false)
+            delay(1500L)
         }
     }
 
@@ -661,17 +698,19 @@ private fun LiveBattleCameraView(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val rightTitle = if (storyQuest != null) {
-                        storyQuest.title
-                    } else {
-                        state.challengedFriendName
-                            ?.takeIf { state.selectedMatchMode == MatchMode.FRIEND_CHALLENGE }
-                            ?: "Pace Bot"
+                    val rightTitle = when {
+                        storyQuest != null -> storyQuest.title
+                        liveMatch != null -> liveMatch.opponent.displayName
+                        state.selectedMatchMode == MatchMode.FRIEND_CHALLENGE && state.challengedFriendName != null ->
+                            state.challengedFriendName
+                        else -> "Pace Bot"
                     }
-                    val rightSub = if (storyQuest != null) {
-                        "Stage ${storyQuest.stageNumber} • Set $currentSetIndex/${storyQuest.sets}"
-                    } else {
-                        "Local Pace"
+                    val rightSub = when {
+                        storyQuest != null ->
+                            if (storyQuest.sets <= 1) "Stage ${storyQuest.stageNumber}"
+                            else "Stage ${storyQuest.stageNumber} • Set $currentSetIndex/${storyQuest.sets}"
+                        liveMatch != null -> "Lv. ${liveMatch.opponent.level} • Live"
+                        else -> "Local Pace"
                     }
                     Column(
                         modifier = Modifier.weight(1f),
@@ -687,7 +726,7 @@ private fun LiveBattleCameraView(
                         Text(
                             text = rightSub,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (storyQuest != null) ArenaColors.EmberGold else ArenaColors.TextSecondary,
+                            color = if (storyQuest != null || liveMatch != null) ArenaColors.EmberGold else ArenaColors.TextSecondary,
                             maxLines = 1,
                             softWrap = false,
                         )
@@ -710,12 +749,14 @@ private fun LiveBattleCameraView(
                     text = when {
                         !isMatchLive -> "GET READY • STARTING IN ${prepSecondsRemaining}s"
                         storyQuest != null && isRestingBetweenSets -> "REST • NEXT SET ${currentSetIndex + 1}/${storyQuest.sets}"
+                        storyQuest != null && storyQuest.sets <= 1 -> "STAGE ${storyQuest.stageNumber} • TARGET ${storyQuest.repsPerSet} REPS"
                         storyQuest != null -> "SET $currentSetIndex/${storyQuest.sets} • TARGET ${storyQuest.repsPerSet} REPS"
+                        liveMatch != null -> "LIVE DUEL VS ${liveMatch.opponent.username.uppercase()} • ${state.selectedDurationSec}s"
                         else -> "Push-Ups • ${state.selectedDurationSec}s"
                     },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (!isMatchLive || storyQuest != null) ArenaColors.EmberGold else ArenaColors.TextSecondary,
-                    fontWeight = if (!isMatchLive || storyQuest != null) FontWeight.Bold else FontWeight.Normal,
+                    color = if (!isMatchLive || storyQuest != null || liveMatch != null) ArenaColors.EmberGold else ArenaColors.TextSecondary,
+                    fontWeight = if (!isMatchLive || storyQuest != null || liveMatch != null) FontWeight.Bold else FontWeight.Normal,
                 )
                 val timerSeconds = if (storyQuest != null) totalElapsedSec else secondsRemaining
                 val mm = timerSeconds / 60
@@ -732,7 +773,7 @@ private fun LiveBattleCameraView(
                 )
             }
 
-            // Score Blocks (Story Set/Total vs Battle YOU/PACE)
+            // Score Blocks (1 box for single-set Story, 2 boxes for multi-set Story or Battle)
             val scoreShape = chamferedShape(10.dp)
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -741,45 +782,68 @@ private fun LiveBattleCameraView(
                 if (storyQuest != null) {
                     val totalRepsSoFar = completedSetsReps + displayReps
                     val totalBadSoFar = completedSetsBadReps + displayBadReps
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(scoreShape)
-                            .background(ArenaColors.Surface)
-                            .border(1.2.dp, ArenaColors.Primary, scoreShape)
-                            .padding(vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            text = "$displayReps / ${storyQuest.repsPerSet}",
-                            style = TabularMetricStyle,
-                            color = ArenaColors.TextPrimary,
-                        )
-                        Text(
-                            text = "SET $currentSetIndex REPS",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ArenaColors.EmberGold,
-                        )
-                    }
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(scoreShape)
-                            .background(ArenaColors.Surface)
-                            .border(1.2.dp, ArenaColors.BorderCrimson, scoreShape)
-                            .padding(vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            text = "$totalRepsSoFar / ${storyQuest.totalTargetReps}",
-                            style = TabularMetricStyle,
-                            color = ArenaColors.TextPrimary,
-                        )
-                        Text(
-                            text = if (totalBadSoFar > 0) "TOTAL • $totalBadSoFar BAD" else "TOTAL REPS",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (totalBadSoFar > 0) ArenaColors.Warning else ArenaColors.TextSecondary,
-                        )
+                    if (storyQuest.sets <= 1) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(scoreShape)
+                                .background(ArenaColors.Surface)
+                                .border(1.2.dp, ArenaColors.Primary, scoreShape)
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = "$displayReps / ${storyQuest.repsPerSet}",
+                                style = TabularMetricStyle,
+                                color = ArenaColors.TextPrimary,
+                            )
+                            Text(
+                                text = if (totalBadSoFar > 0) "PUSH-UPS • $totalBadSoFar BAD" else "PUSH-UPS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (totalBadSoFar > 0) ArenaColors.Warning else ArenaColors.EmberGold,
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(scoreShape)
+                                .background(ArenaColors.Surface)
+                                .border(1.2.dp, ArenaColors.Primary, scoreShape)
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = "$displayReps / ${storyQuest.repsPerSet}",
+                                style = TabularMetricStyle,
+                                color = ArenaColors.TextPrimary,
+                            )
+                            Text(
+                                text = "SET $currentSetIndex REPS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ArenaColors.EmberGold,
+                            )
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(scoreShape)
+                                .background(ArenaColors.Surface)
+                                .border(1.2.dp, ArenaColors.BorderCrimson, scoreShape)
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = "$totalRepsSoFar / ${storyQuest.totalTargetReps}",
+                                style = TabularMetricStyle,
+                                color = ArenaColors.TextPrimary,
+                            )
+                            Text(
+                                text = if (totalBadSoFar > 0) "TOTAL • $totalBadSoFar BAD" else "TOTAL REPS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (totalBadSoFar > 0) ArenaColors.Warning else ArenaColors.TextSecondary,
+                            )
+                        }
                     }
                 } else {
                     Column(
@@ -812,14 +876,14 @@ private fun LiveBattleCameraView(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
-                            text = "$livePaceScore",
+                            text = "${liveMatch?.opponentReps ?: livePaceScore}",
                             style = TabularMetricStyle,
                             color = ArenaColors.TextPrimary,
                         )
                         Text(
-                            text = "PACE ($paceTarget)",
+                            text = if (liveMatch != null) "${liveMatch.opponent.username.uppercase()} (LIVE)" else "PACE ($paceTarget)",
                             style = MaterialTheme.typography.labelSmall,
-                            color = ArenaColors.TextSecondary,
+                            color = if (liveMatch != null) ArenaColors.EmberGold else ArenaColors.TextSecondary,
                         )
                     }
                 }
@@ -827,10 +891,18 @@ private fun LiveBattleCameraView(
 
             // Fiery Moving Battle Bar
             MovingBattleBar(
-                myLabel = if (storyQuest != null) "SET $currentSetIndex" else "YOU",
+                myLabel = when {
+                    storyQuest != null && storyQuest.sets <= 1 -> "REPS"
+                    storyQuest != null -> "SET $currentSetIndex"
+                    else -> "YOU"
+                },
                 myScore = displayReps,
-                opponentLabel = if (storyQuest != null) "GOAL" else "PACE",
-                opponentScore = storyQuest?.repsPerSet ?: livePaceScore,
+                opponentLabel = when {
+                    storyQuest != null -> "GOAL"
+                    liveMatch != null -> liveMatch.opponent.username.uppercase()
+                    else -> "PACE"
+                },
+                opponentScore = storyQuest?.repsPerSet ?: liveMatch?.opponentReps ?: livePaceScore,
                 reducedMotion = state.reducedMotion,
             )
 
@@ -1269,9 +1341,19 @@ fun MatchResultScreen(
                 Spacer(modifier = Modifier.height(4.dp))
                 if (result.wonAgainstPace) {
                     EmberGoldText(
-                        text = if (result.isStoryTrial) "TRIAL CONQUERED" else "VICTORY",
-                        fontSize = if (result.isStoryTrial) 30.sp else 38.sp,
+                        text = if (result.isStoryTrial) "CONGRATULATIONS!" else "VICTORY",
+                        fontSize = if (result.isStoryTrial) 28.sp else 38.sp,
                     )
+                    if (result.isStoryTrial) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "TRIAL CONQUERED",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ArenaColors.Success,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 1.6.sp,
+                        )
+                    }
                 } else {
                     ForgedSteelText(
                         text = if (result.isStoryTrial) "TRIAL INCOMPLETE" else "SESSION COMPLETE",

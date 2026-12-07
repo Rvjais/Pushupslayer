@@ -6,6 +6,8 @@ import com.example.pushupsslayer.domain.model.FriendshipStatus
 import com.example.pushupsslayer.domain.model.GroupCommunityPreview
 import com.example.pushupsslayer.domain.model.LeaderboardPreviewRow
 import com.example.pushupsslayer.domain.model.LeaderboardTab
+import com.example.pushupsslayer.domain.model.LiveDuelOpponent
+import com.example.pushupsslayer.domain.model.LiveDuelSession
 import com.example.pushupsslayer.domain.model.PublicWarriorProfile
 import com.example.pushupsslayer.domain.model.WarriorSearchResult
 import kotlinx.coroutines.Dispatchers
@@ -246,6 +248,58 @@ data class CompleteMatchResponseDto(
     val storyPassed: Boolean = false,
 )
 
+@Serializable
+data class MatchmakingJoinBodyDto(val durationSec: Int)
+
+@Serializable
+data class LiveDuelOpponentDto(
+    val username: String,
+    val displayName: String = "",
+    val level: Int = 1,
+    val rating: Int = 1200,
+) {
+    fun toModel(): LiveDuelOpponent = LiveDuelOpponent(
+        username = username,
+        displayName = displayName.ifBlank { username },
+        level = level,
+        rating = rating,
+    )
+}
+
+@Serializable
+data class LiveDuelDto(
+    val matchId: String,
+    val durationSec: Int,
+    val status: String = "active",
+    val opponent: LiveDuelOpponentDto,
+    val myReps: Int = 0,
+    val opponentReps: Int = 0,
+    val opponentFinished: Boolean = false,
+) {
+    fun toModel(): LiveDuelSession = LiveDuelSession(
+        matchId = matchId,
+        durationSec = durationSec,
+        opponent = opponent.toModel(),
+        myReps = myReps,
+        opponentReps = opponentReps,
+        opponentFinished = opponentFinished,
+    )
+}
+
+@Serializable
+data class MatchmakingResponseDto(
+    val status: String,
+    val durationSec: Int = 60,
+    val waitingCount: Int = 0,
+    val match: LiveDuelDto? = null,
+)
+
+@Serializable
+data class LiveMatchProgressBodyDto(val reps: Int, val finished: Boolean = false)
+
+@Serializable
+data class LiveMatchEnvelopeDto(val match: LiveDuelDto)
+
 private fun parseFriendshipStatus(raw: String): FriendshipStatus = when (raw.lowercase()) {
     "friends" -> FriendshipStatus.FRIENDS
     "outgoing_pending" -> FriendshipStatus.OUTGOING_PENDING
@@ -320,6 +374,15 @@ class PushupSlayerApiClient(
                 method = "POST",
                 bodyJson = json.encodeToString(AuthRequestDto(username, password)),
             )
+        }
+
+    suspend fun fetchMe(baseUrl: String, token: String): ApiResult<UserProfileDto> =
+        withContext(Dispatchers.IO) {
+            when (val res = executeRequest<UserEnvelopeDto>(baseUrl, "/users/me", token = token)) {
+                is ApiResult.Success -> ApiResult.Success(res.data.user)
+                is ApiResult.HttpError -> res
+                is ApiResult.NetworkError -> res
+            }
         }
 
     suspend fun updateDisplayName(baseUrl: String, token: String, displayName: String): ApiResult<UserProfileDto> =
@@ -533,5 +596,67 @@ class PushupSlayerApiClient(
                 ),
             ),
         )
+    }
+
+    suspend fun joinMatchmaking(
+        baseUrl: String,
+        token: String,
+        durationSec: Int,
+    ): ApiResult<MatchmakingResponseDto> = withContext(Dispatchers.IO) {
+        executeRequest(
+            baseUrl = baseUrl,
+            path = "/matchmaking/join",
+            method = "POST",
+            token = token,
+            bodyJson = json.encodeToString(MatchmakingJoinBodyDto(durationSec = durationSec)),
+        )
+    }
+
+    suspend fun pollMatchmakingStatus(
+        baseUrl: String,
+        token: String,
+    ): ApiResult<MatchmakingResponseDto> = withContext(Dispatchers.IO) {
+        executeRequest(
+            baseUrl = baseUrl,
+            path = "/matchmaking/status",
+            method = "GET",
+            token = token,
+        )
+    }
+
+    suspend fun cancelMatchmaking(
+        baseUrl: String,
+        token: String,
+    ): ApiResult<MatchmakingResponseDto> = withContext(Dispatchers.IO) {
+        executeRequest(
+            baseUrl = baseUrl,
+            path = "/matchmaking/cancel",
+            method = "POST",
+            token = token,
+            bodyJson = "{}",
+        )
+    }
+
+    suspend fun updateLiveMatchProgress(
+        baseUrl: String,
+        token: String,
+        matchId: String,
+        reps: Int,
+        finished: Boolean,
+    ): ApiResult<LiveDuelSession> = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(matchId, "UTF-8").replace("+", "%20")
+        when (
+            val res = executeRequest<LiveMatchEnvelopeDto>(
+                baseUrl = baseUrl,
+                path = "/matches/live/$encoded/progress",
+                method = "POST",
+                token = token,
+                bodyJson = json.encodeToString(LiveMatchProgressBodyDto(reps = reps, finished = finished)),
+            )
+        ) {
+            is ApiResult.Success -> ApiResult.Success(res.data.match.toModel())
+            is ApiResult.HttpError -> res
+            is ApiResult.NetworkError -> res
+        }
     }
 }
